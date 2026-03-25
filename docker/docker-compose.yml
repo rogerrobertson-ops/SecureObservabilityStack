@@ -1,0 +1,209 @@
+version: "3.9"
+
+# Secure Observability Stack — Local Development
+# Mirrors production ECS deployment with security controls relaxed for local use.
+# Do NOT use this compose file in production.
+
+networks:
+  observability:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+
+volumes:
+  grafana-data:
+  mimir-data:
+  loki-data:
+  tempo-data:
+  prometheus-data:
+
+services:
+
+  # ── Grafana ────────────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: grafana
+    restart: unless-stopped
+    user: "472"
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: changeme_local
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SECURE: "false"           # true in prod (HTTPS only)
+      GF_SECURITY_STRICT_TRANSPORT_SECURITY: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SERVER_ENABLE_GZIP: "true"
+      GF_LOG_MODE: console
+      GF_LOG_LEVEL: warn
+      # Audit logging — forwarded to Loki in prod via Grafana Agent
+      GF_LOG_FILTERS: "quota:debug alerting.notifier:debug"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - observability
+    depends_on:
+      - mimir
+      - loki
+      - tempo
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Mimir (scalable Prometheus-compatible metrics) ─────────────────────────
+  mimir:
+    image: grafana/mimir:2.12.0
+    container_name: mimir
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/mimir/mimir-config.yml
+      - --target=all
+    ports:
+      - "9009:9009"
+    volumes:
+      - ../mimir/mimir-config.yml:/etc/mimir/mimir-config.yml:ro
+      - mimir-data:/data
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9009/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Loki (log aggregation) ─────────────────────────────────────────────────
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: loki
+    restart: unless-stopped
+    command: -config.file=/etc/loki/loki-config.yml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ../loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+      - loki-data:/loki
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3100/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Tempo (distributed tracing) ───────────────────────────────────────────
+  tempo:
+    image: grafana/tempo:2.4.2
+    container_name: tempo
+    restart: unless-stopped
+    command: -config.file=/etc/tempo/tempo-config.yml
+    ports:
+      - "3200:3200"    # Tempo HTTP API
+      - "4317:4317"    # OTLP gRPC ingest
+      - "4318:4318"    # OTLP HTTP ingest
+    volumes:
+      - ../tempo/tempo-config.yml:/etc/tempo/tempo-config.yml:ro
+      - tempo-data:/var/tempo
+    networks:
+      - observability
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3200/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Prometheus (scrape + forward to Mimir) ────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: prometheus
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2h     # Short local retention; Mimir is the long store
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks:
+      - observability
+    depends_on:
+      - mimir
+
+  # ── Grafana Agent (telemetry collector) ───────────────────────────────────
+  grafana-agent:
+    image: grafana/agent:v0.40.4
+    container_name: grafana-agent
+    restart: unless-stopped
+    command:
+      - run
+      - /etc/agent/agent-config.river
+    volumes:
+      - ./agent-config.river:/etc/agent/agent-config.river:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # Collect Docker logs
+    networks:
+      - observability
+    depends_on:
+      - loki
+      - mimir
+      - tempo
+
+  # ── Alertmanager ──────────────────────────────────────────────────────────
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: alertmanager
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --log.level=warn
+    ports:
+      - "9093:9093"
+    volumes:
+      - ../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    networks:
+      - observability
+
+  # ── Node Exporter (host metrics) ──────────────────────────────────────────
+  node-exporter:
+    image: prom/node-exporter:v1.7.0
+    container_name: node-exporter
+    restart: unless-stopped
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --collector.disable-defaults
+      - --collector.cpu
+      - --collector.meminfo
+      - --collector.diskstats
+      - --collector.filesystem
+      - --collector.netdev
+    volumes:
+      - /:/host:ro,rslave
+    networks:
+      - observability
+
+  # ── cAdvisor (container metrics) ─────────────────────────────────────────
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: unless-stopped
+    privileged: true
+    devices:
+      - /dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks:
+      - observability

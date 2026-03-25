@@ -1,0 +1,100 @@
+# grafana/provisioning/datasources/datasources.yml
+# Auto-provisions all LGTM datasources on Grafana startup.
+# Trace-to-logs and trace-to-metrics correlations configured here.
+
+apiVersion: 1
+
+deleteDatasources:
+  - name: Prometheus
+    orgId: 1
+
+datasources:
+
+  # ── Mimir (metrics) ─────────────────────────────────────────────────────────
+  - name: Mimir
+    type: prometheus
+    access: proxy
+    orgId: 1
+    uid: mimir
+    url: http://mimir:9009/prometheus
+    isDefault: true
+    jsonData:
+      httpMethod: POST
+      prometheusType: Mimir
+      prometheusVersion: "2.9.0"
+      timeInterval: "15s"
+      exemplarTraceIdDestinations:
+        - name: traceID
+          datasourceUid: tempo    # Click exemplar → jump to Tempo trace
+    version: 1
+    editable: false              # Prevent dashboard editors from changing datasource config
+
+  # ── Loki (logs) ─────────────────────────────────────────────────────────────
+  - name: Loki
+    type: loki
+    access: proxy
+    orgId: 1
+    uid: loki
+    url: http://loki:3100
+    jsonData:
+      derivedFields:
+        # Extract traceID from log lines and link to Tempo
+        - matcherRegex: "traceID=(\\w+)"
+          name: TraceID
+          url: "$${__value.raw}"
+          datasourceUid: tempo
+          urlDisplayLabel: "View trace in Tempo"
+        # Extract request ID for correlation
+        - matcherRegex: "requestId=(\\w+-\\w+-\\w+-\\w+-\\w+)"
+          name: RequestID
+          url: ""
+    version: 1
+    editable: false
+
+  # ── Tempo (traces) ───────────────────────────────────────────────────────────
+  - name: Tempo
+    type: tempo
+    access: proxy
+    orgId: 1
+    uid: tempo
+    url: http://tempo:3200
+    jsonData:
+      httpMethod: GET
+      tracesToLogsV2:
+        datasourceUid: loki       # Trace → jump to related logs
+        filterByTraceID: true
+        filterBySpanID: false
+        customQuery: false
+        tags:
+          - key: service.name
+            value: service
+      tracesToMetrics:
+        datasourceUid: mimir      # Trace → jump to service metrics
+        tags:
+          - key: service.name
+            value: job
+        queries:
+          - name: Request rate
+            query: "rate(http_requests_total{$$__tags}[5m])"
+          - name: Error rate
+            query: "rate(http_requests_total{$$__tags, status=~'5..'}[5m])"
+      serviceMap:
+        datasourceUid: mimir      # Service graph from Tempo metrics
+      search:
+        hide: false
+      nodeGraph:
+        enabled: true
+    version: 1
+    editable: false
+
+  # ── Alertmanager ─────────────────────────────────────────────────────────────
+  - name: Alertmanager
+    type: alertmanager
+    access: proxy
+    orgId: 1
+    uid: alertmanager
+    url: http://alertmanager:9093
+    jsonData:
+      implementation: prometheus
+    version: 1
+    editable: false

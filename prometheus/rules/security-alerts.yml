@@ -1,0 +1,147 @@
+# prometheus/rules/security-alerts.yml
+# Security-focused alerting rules.
+# Routes to slack-security (warnings) and pagerduty-critical (critical).
+
+groups:
+
+  - name: security.access
+    interval: 1m
+    rules:
+
+      # Too many failed Grafana logins — possible brute force
+      - alert: GrafanaLoginBruteForce
+        expr: |
+          increase(grafana_api_login_total{reason="auth-failed"}[5m]) > 5
+        for: 0m
+        labels:
+          severity: critical
+          category: security
+        annotations:
+          summary: "High rate of failed Grafana logins"
+          description: "{{ $value | humanize }} failed login attempts in 5 minutes on {{ $labels.instance }}. Possible brute force attack."
+          runbook_url: "https://github.com/YOUR_USERNAME/secure-observability-stack/blob/main/docs/runbooks/incident-response.md#p1--security-incident-suspected-breach"
+
+      # Grafana admin user created outside of SSO (could indicate backdoor)
+      - alert: GrafanaAdminUserCreated
+        expr: |
+          increase(grafana_stat_total_users[5m]) > 0
+          and on() grafana_stat_active_admins > 1
+        for: 0m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "New Grafana user created — verify this is expected"
+          description: "A new user account was created in Grafana. Verify this was done via approved SSO provisioning."
+
+      # Unexpected AWS API calls from ECS task roles
+      # (Detected via CloudWatch Metrics on CloudTrail)
+      - alert: UnexpectedIAMActivity
+        expr: |
+          aws_cloudtrail_error_count{error_code="AccessDenied"} > 10
+        for: 5m
+        labels:
+          severity: warning
+          category: security
+        annotations:
+          summary: "High rate of IAM AccessDenied errors"
+          description: "{{ $value }} AccessDenied errors in the last 5 minutes. May indicate a misconfigured IAM policy or unauthorized access attempt."
+
+  - name: security.encryption
+    interval: 5m
+    rules:
+
+      # KMS key scheduled for deletion
+      - alert: KMSKeyDeletionScheduled
+        expr: |
+          aws_kms_key_pending_deletion == 1
+        for: 0m
+        labels:
+          severity: critical
+          category: security
+        annotations:
+          summary: "KMS key scheduled for deletion"
+          description: "A KMS key used for observability data encryption is scheduled for deletion. This will make encrypted data permanently unreadable."
+
+  - name: slo.availability
+    interval: 30s
+    rules:
+
+      # Error budget burn rate (fast burn = alert immediately)
+      - alert: ErrorBudgetBurnRateFast
+        expr: |
+          (
+            rate(http_requests_total{status=~"5.."}[1h])
+            /
+            rate(http_requests_total[1h])
+          ) > 14.4 * (1 - 0.999)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Fast error budget burn: {{ $labels.service }}"
+          description: "Service {{ $labels.service }} is burning error budget 14.4× faster than allowed. At this rate, the monthly error budget will be exhausted in ~2 hours."
+          runbook_url: "https://github.com/YOUR_USERNAME/secure-observability-stack/blob/main/docs/runbooks/incident-response.md"
+
+      # Slow burn — less urgent but needs investigation
+      - alert: ErrorBudgetBurnRateSlow
+        expr: |
+          (
+            rate(http_requests_total{status=~"5.."}[6h])
+            /
+            rate(http_requests_total[6h])
+          ) > 6 * (1 - 0.999)
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Slow error budget burn: {{ $labels.service }}"
+          description: "Service {{ $labels.service }} is burning error budget 6× faster than allowed over the last 6 hours."
+
+  - name: observability.stack.health
+    interval: 30s
+    rules:
+
+      # Loki ingestion stopped
+      - alert: LokiIngestionStopped
+        expr: |
+          rate(loki_distributor_bytes_received_total[5m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Loki is not receiving logs"
+          description: "No bytes received by Loki distributor in the last 5 minutes. Log ingestion pipeline may be broken."
+
+      # Mimir ingestion stopped
+      - alert: MimirIngestionStopped
+        expr: |
+          rate(cortex_distributor_samples_in_total[5m]) == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Mimir is not receiving metrics"
+          description: "No samples received by Mimir distributor in the last 5 minutes."
+
+      # High label cardinality warning (expensive queries ahead)
+      - alert: HighLabelCardinality
+        expr: |
+          prometheus_tsdb_symbol_table_size_bytes > 500 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High metric cardinality detected"
+          description: "Prometheus symbol table is {{ $value | humanizeBytes }}. High cardinality metrics may cause query timeouts and increased storage costs. Review label usage."
+
+      # S3 storage costs climbing unexpectedly
+      - alert: S3StorageGrowthAnomaly
+        expr: |
+          rate(aws_s3_bucket_size_bytes[24h]) > 10 * 1024 * 1024 * 1024
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "S3 storage growing faster than expected"
+          description: "S3 bucket {{ $labels.bucket }} is growing at {{ $value | humanizeBytes }}/day. Review log volume and retention settings."

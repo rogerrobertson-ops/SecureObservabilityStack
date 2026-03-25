@@ -1,0 +1,19 @@
+# grafana/provisioning/dashboards/dashboards.yml
+# Auto-loads dashboard JSON files from the dashboards directory on startup.
+# Changes to JSON files are picked up on Grafana restart or within poll_interval.
+
+apiVersion: 1
+
+providers:
+  - name: "Secure Observability Stack"
+    orgId: 1
+    folder: "Stack Monitoring"
+    folderUid: "stack-monitoring"
+    type: file
+    disableDeletion: true       # Don't delete dashboards removed from disk
+    updateIntervalSeconds: 30   # Poll for changes every 30s
+    allowUiUpdates: false       # Provisioned dashboards are read-only in the UI
+                                # Export changes with scripts/backup-dashboards.sh
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: true   # Subdirectory = Grafana folder

@@ -1,0 +1,139 @@
+// docker/agent-config.river
+// Grafana Agent — unified telemetry collector using River config syntax.
+// Collects metrics, logs, and traces and forwards to the LGTM stack.
+// In production (ECS), deploy as a sidecar or daemon per host.
+
+// ── Metrics ───────────────────────────────────────────────────────────────────
+
+prometheus.scrape "node_exporter" {
+  targets = [{ "__address__" = "node-exporter:9100" }]
+  forward_to = [prometheus.remote_write.mimir.receiver]
+  job_name = "node-exporter"
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "cadvisor" {
+  targets = [{ "__address__" = "cadvisor:8080" }]
+  forward_to = [prometheus.remote_write.mimir.receiver]
+  job_name = "cadvisor"
+  scrape_interval = "15s"
+}
+
+prometheus.scrape "grafana" {
+  targets = [{ "__address__" = "grafana:3000" }]
+  forward_to = [prometheus.remote_write.mimir.receiver]
+  job_name = "grafana"
+  metrics_path = "/metrics"
+}
+
+prometheus.remote_write "mimir" {
+  endpoint {
+    url = "http://mimir:9009/api/v1/push"
+
+    queue_config {
+      max_samples_per_send = 10000
+      max_shards           = 200
+      capacity             = 2500
+    }
+  }
+}
+
+// ── Logs ──────────────────────────────────────────────────────────────────────
+
+// Collect Docker container logs via the Docker API
+loki.source.docker "containers" {
+  host             = "unix:///var/run/docker.sock"
+  targets          = discovery.docker.containers.targets
+  forward_to       = [loki.process.add_labels.receiver]
+  relabeling_rules = loki.relabel.docker.rules
+}
+
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+loki.relabel "docker" {
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    target_label  = "container"
+    regex         = "/(.*)"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+  forward_to = []
+}
+
+// Add standard labels to all log streams
+loki.process "add_labels" {
+  stage.static_labels {
+    values = {
+      environment = "local-dev",
+      cluster     = "docker-compose",
+    }
+  }
+
+  // Parse JSON log lines if present (Grafana, Mimir emit JSON)
+  stage.json {
+    expressions = {
+      level = "level",
+      msg   = "msg",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level = "",
+    }
+  }
+
+  // Drop debug logs from noisy internal services to save storage
+  stage.drop {
+    expression  = ".*debug.*"
+    source      = "level"
+    drop_counter_reason = "debug_log_drop"
+  }
+
+  forward_to = [loki.write.loki.receiver]
+}
+
+loki.write "loki" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ── Traces ────────────────────────────────────────────────────────────────────
+
+// Receive OTLP traces and forward to Tempo
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+    tls {
+      insecure = true    // Internal only — enable TLS for production
+    }
+  }
+}
+
+// ── Agent self-monitoring ─────────────────────────────────────────────────────
+
+prometheus.exporter.self "agent" {}
+
+prometheus.scrape "agent_self" {
+  targets    = prometheus.exporter.self.agent.targets
+  forward_to = [prometheus.remote_write.mimir.receiver]
+  job_name   = "grafana-agent"
+}

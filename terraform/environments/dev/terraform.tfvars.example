@@ -1,0 +1,48 @@
+# terraform/environments/dev/terraform.tfvars.example
+# Copy to terraform.tfvars and fill in your values.
+# Do NOT commit terraform.tfvars to git — it is in .gitignore.
+
+project     = "obs-stack"
+environment = "dev"
+aws_region  = "eu-north-1"    # Stockholm — adjust to your region
+
+# Networking
+vpc_cidr           = "10.10.0.0/16"
+availability_zones = ["eu-north-1a", "eu-north-1b"]
+
+# Domain (needs ACM certificate in same region)
+domain_name         = "observability.dev.yourdomain.com"
+acm_certificate_arn = "arn:aws:acm:eu-north-1:123456789012:certificate/your-cert-id"
+
+# SSO — Grafana SAML (Okta example)
+grafana_saml_enabled       = true
+grafana_saml_idp_metadata_url = "https://yourcompany.okta.com/app/your-app-id/sso/saml/metadata"
+
+# Alert destinations (leave empty to disable)
+pagerduty_secret_arn = ""    # arn:aws:secretsmanager:... or ""
+slack_secret_arn     = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:obs-stack/dev/slack-webhook"
+
+# Storage retention (days)
+loki_retention_days  = 30    # Dev: 30 days. Prod: 90+
+mimir_retention_days = 30
+tempo_retention_days = 7
+
+# Compute sizing (dev: smaller = cheaper)
+grafana_cpu    = 512     # 0.5 vCPU
+grafana_memory = 1024    # 1 GB
+
+mimir_cpu    = 1024
+mimir_memory = 2048
+
+loki_cpu    = 512
+loki_memory = 1024
+
+tempo_cpu    = 512
+tempo_memory = 1024
+
+tags = {
+  Project     = "secure-observability-stack"
+  Environment = "dev"
+  ManagedBy   = "terraform"
+  Owner       = "platform-engineering"
+}
