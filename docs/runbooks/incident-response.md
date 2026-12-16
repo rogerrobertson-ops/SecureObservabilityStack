@@ -59,7 +59,7 @@ aws secretsmanager get-secret-value \
 
 ## P1 — Loki ingest failure (logs not arriving)
 
-**Symptoms:** Log volume panels showing zero. Grafana Agent reporting push errors.
+**Symptoms:** Log volume panels showing zero. Alloy reporting push errors (`docker compose logs alloy`, or the Alloy UI on port 12345).
 
 ```bash
 # Check Loki health
@@ -89,9 +89,11 @@ curl -s http://loki:3100/metrics | grep loki_distributor_ingester_push_failed
 3. Identify the scope:
 
 ```bash
-# Check Grafana audit log for anomalous access
-# In Grafana: Explore → Loki → query:
-# {app="grafana"} |= "audit" | json | line_format "{{.ts}} {{.action}} {{.user}} {{.ip}}"
+# Check Grafana access for anomalies: open the "Grafana Access & Security" dashboard, or in
+# Grafana: Explore → Loki → query:
+# {service="grafana"} | logfmt | status=~"401|403" | line_format "{{.t}} {{.method}} {{.path}} {{.status}} {{.remote_addr}}"
+# Write calls to user, permission and datasource APIs:
+# {service="grafana"} | logfmt | method=~"POST|PUT|PATCH|DELETE" | path=~"/api/(admin|teams|access-control|users|datasources).*"
 
 # Check CloudTrail for unexpected API calls
 aws cloudtrail lookup-events \

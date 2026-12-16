@@ -1,0 +1,38 @@
+# Copy to terraform.tfvars (git-ignored) and fill in your values.
+
+aws_region         = "eu-north-1"
+availability_zones = ["eu-north-1a", "eu-north-1b"]
+
+# Grafana's public host name and its ACM certificate (same region)
+domain_name         = "observability.example.com"
+acm_certificate_arn = "arn:aws:acm:eu-north-1:123456789012:certificate/00000000-0000-0000-0000-000000000000"
+
+# Restrict who can reach Grafana, e.g. your VPN egress range
+allowed_ingress_cidrs = ["0.0.0.0/0"]
+
+# Security event alerts (KMS key changes, CloudTrail tampering, bucket policy changes, AccessDenied)
+security_alert_email = "security-team@example.com"
+
+# Single sign-on with OpenID Connect. Okta example; Microsoft Entra ID works the same way.
+# Store the client secret in Secrets Manager first and put its ARN here.
+oidc = {
+  enabled           = false
+  name              = "Okta"
+  client_id         = "0oa0000000000000000"
+  client_secret_arn = "arn:aws:secretsmanager:eu-north-1:123456789012:secret:obs-stack-prod/grafana/oidc-client-secret"
+  scopes            = "openid profile email groups"
+  auth_url          = "https://example.okta.com/oauth2/v1/authorize"
+  token_url         = "https://example.okta.com/oauth2/v1/token"
+  api_url           = "https://example.okta.com/oauth2/v1/userinfo"
+  # Map identity-provider groups to Grafana roles; anyone not in a group is refused
+  role_attribute_path = "contains(groups[*], 'grafana-admins') && 'Admin' || contains(groups[*], 'grafana-editors') && 'Editor' || contains(groups[*], 'grafana-viewers') && 'Viewer'"
+}
+
+smtp = {
+  enabled = false
+}
+
+extra_tags = {
+  Owner      = "platform-engineering"
+  CostCentre = "observability"
+}

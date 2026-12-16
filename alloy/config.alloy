@@ -1,0 +1,99 @@
+// alloy/config.alloy
+// Grafana Alloy: collects container logs and receives OpenTelemetry traces.
+// (Alloy replaces Grafana Agent, which reached end of life in November 2025.)
+// Metrics are scraped by Prometheus and remote-written to Mimir; see prometheus/prometheus.yml.
+
+// ── Logs: every container on this Docker host ────────────────────────────────
+
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+// Only the relabel rules are used (by loki.source.docker below); no targets pass through here
+discovery.relabel "containers" {
+  targets = []
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service"
+  }
+}
+
+loki.source.docker "containers" {
+  host          = "unix:///var/run/docker.sock"
+  targets       = discovery.docker.containers.targets
+  relabel_rules = discovery.relabel.containers.rules
+  forward_to    = [loki.process.standard.receiver]
+}
+
+loki.process "standard" {
+  stage.static_labels {
+    values = {
+      environment = "local",
+      cluster     = "docker-compose",
+    }
+  }
+
+  // Pull out the log level (level=info, level="warn", ...) as a label. A regex rather than a
+  // logfmt parser, so lines in other formats pass through untouched instead of raising errors.
+  stage.regex {
+    expression = "(?i)\\blevel=\"?(?P<level>[a-z]+)"
+  }
+
+  stage.labels {
+    values = { level = "" }
+  }
+
+  // Drop debug lines to save storage
+  stage.drop {
+    source              = "level"
+    expression          = "debug"
+    drop_counter_reason = "debug_log"
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
+
+// ── Traces: OTLP in, Tempo out ────────────────────────────────────────────────
+
+otelcol.receiver.otlp "default" {
+  grpc {
+    endpoint = "0.0.0.0:4317"
+  }
+
+  http {
+    endpoint = "0.0.0.0:4318"
+  }
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlp.tempo.input]
+  }
+}
+
+otelcol.exporter.otlp "tempo" {
+  client {
+    endpoint = "tempo:4317"
+
+    tls {
+      insecure = true // container network only; use TLS across hosts
+    }
+  }
+}

@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    name: Terraform fmt and validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Format
+        run: terraform fmt -check -recursive -diff terraform
+
+      - name: Validate
+        run: |
+          for dir in bootstrap environments/dev environments/prod; do
+            echo "::group::$dir"
+            terraform -chdir="terraform/$dir" init -backend=false -input=false
+            terraform -chdir="terraform/$dir" validate
+            echo "::endgroup::"
+          done
+
+  configs:
+    name: Component configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prometheus config and alert rules (promtool)
+        run: |
+          docker run --rm -v "$PWD:/w" -w /w --entrypoint promtool prom/prometheus:v3.5.0 check config prometheus/prometheus.yml
+          docker run --rm -v "$PWD:/w" -w /w --entrypoint promtool prom/prometheus:v3.5.0 check rules prometheus/rules/security-alerts.yml
+
+      - name: Alertmanager config (amtool)
+        run: |
+          docker run --rm -v "$PWD/alertmanager:/etc/alertmanager" \
+            -v "$PWD/alertmanager/local-secrets:/etc/alertmanager/secrets" \
+            --entrypoint amtool prom/alertmanager:v0.28.1 check-config /etc/alertmanager/alertmanager.yml
+
+      - name: Alloy config syntax
+        run: docker run --rm -v "$PWD/alloy:/etc/alloy" grafana/alloy:v1.8.0 fmt /etc/alloy/config.alloy
+
+      - name: Loki config (local)
+        run: docker run --rm -v "$PWD/loki:/etc/loki" grafana/loki:3.5.0 -config.file=/etc/loki/loki-config.yml -verify-config
+
+      - name: Render the ECS (S3) templates
+        run: python3 .github/scripts/render-ecs-templates.py rendered
+
+      - name: Loki config (ECS)
+        run: docker run --rm -v "$PWD/rendered:/etc/loki" grafana/loki:3.5.0 -config.file=/etc/loki/loki.yaml -verify-config
+
+      - name: Mimir and Tempo configs (ECS) parse cleanly
+        run: |
+          # Start each with its rendered config and dummy credentials. S3 calls will fail,
+          # which is expected; any configuration error fails the step.
+          check() {
+            local name="$1" image="$2" file="$3"
+            docker run -d --name "$name" -e AWS_ACCESS_KEY_ID=ci -e AWS_SECRET_ACCESS_KEY=ci \
+              -v "$PWD/rendered:/etc/cfg" "$image" -config.file="/etc/cfg/$file" >/dev/null
+            sleep 15
+            docker logs "$name" > "$name.log" 2>&1 || true
+            docker rm -f "$name" >/dev/null
+            if grep -Ei "error loading config|failed parsing config|not found in type|cannot unmarshal|invalid configuration|field .* not found" "$name.log"; then
+              echo "::error::$name rejected its configuration"; cat "$name.log"; return 1
+            fi
+            echo "$name: configuration accepted"
+          }
+          check mimir grafana/mimir:2.16.0 mimir.yaml
+          check tempo grafana/tempo:2.7.2 tempo.yaml
+
+      - name: Dashboards are valid JSON
+        run: for f in grafana/dashboards/*.json; do jq -e '.uid and .title' "$f" >/dev/null && echo "ok $f"; done
+
+      - name: Shell scripts (shellcheck)
+        run: shellcheck scripts/*.sh .github/scripts/*.sh
+
+  stack:
+    name: Local stack end-to-end
+    needs: configs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start the stack
+        run: docker compose -f docker/docker-compose.yml up -d
+
+      - name: Smoke test
+        run: .github/scripts/smoke-test.sh
+
+      - name: Logs
+        if: always()
+        run: docker compose -f docker/docker-compose.yml logs --no-color --tail=80
+
+      - name: Stop
+        if: always()
+        run: docker compose -f docker/docker-compose.yml down -v

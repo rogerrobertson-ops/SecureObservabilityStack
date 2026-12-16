@@ -1,0 +1,26 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraform.tfstate.lock.info
+
+# Site-specific values: commit the .example files only
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+backend.hcl
+
+# CI output
+rendered/
+
+# Editors and OS
+.idea/
+.vscode/
+.DS_Store

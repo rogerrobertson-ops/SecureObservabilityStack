@@ -43,35 +43,27 @@ Secrets (Grafana DB password, SMTP credentials, Alertmanager webhook URLs) are s
 
 ---
 
-## Data flow
+## Data flow (AWS deployment)
 
 ```
-[Applications / Infrastructure]
-        │
-        │  OpenTelemetry (metrics, logs, traces)
-        ▼
-[Grafana Agent — per host/cluster]
-        │
-   ┌────┴───────────────────────────────────┐
-   │                                         │
-   ▼ metrics (Prometheus remote write)       ▼ logs (Loki push API)
-[Mimir]                                   [Loki]
-   │                                         │
-   └──────────────┐  ┌──────────────────────┘
-                  ▼  ▼
-               [S3 — KMS encrypted]
-                  │
-        ┌─────────┴──────────┐
-        │                    │
-        ▼                    ▼
-     [Tempo]             [Alertmanager]
-     (traces)            (routing)
-        │                    │
-        └──────┬─────────────┘
-               ▼
-           [Grafana]  ◄── SSO (Okta/Azure AD)
-               │
-           [Users]
+ Applications and infrastructure in the VPC
+   │  collectors (Grafana Alloy or Prometheus) run next to the workloads
+   │
+   ├── metrics: Prometheus remote-write ──► Mimir  ─┐
+   ├── logs:    Loki push API ────────────► Loki   ─┼─► S3 (one bucket each, KMS CMK,
+   └── traces:  OTLP gRPC/HTTP ───────────► Tempo  ─┘        TLS-only bucket policies)
+                                              │
+                         Tempo metrics generator → Mimir (RED metrics, service graph)
+
+ Mimir, Loki, Tempo: ECS Fargate, private subnets, found via Cloud Map DNS (<service>.<project>-<env>.internal)
+
+ Users ──HTTPS──► ALB (TLS 1.2+, access logs) ──► Grafana (ECS Fargate, private subnets)
+                                                    │  SSO through OpenID Connect (Okta, Entra ID)
+                                                    │  state in RDS PostgreSQL (encrypted, private)
+                                                    └► queries Mimir, Loki, Tempo
+
+ Every AWS API call ──► CloudTrail ──► S3 audit bucket (Object Lock)
+                                  └──► EventBridge security rules ──► SNS (KMS-encrypted)
 ```
 
 See [`data-flows.md`](data-flows.md) for detailed per-request traces through the stack.
@@ -82,10 +74,10 @@ See [`data-flows.md`](data-flows.md) for detailed per-request traces through the
 
 | Component | Scaling approach |
 |-----------|-----------------|
-| Grafana | ECS service horizontal scale (stateless — database in RDS) |
+| Grafana | ECS service autoscaling on CPU (stateless; state in RDS PostgreSQL) |
 | Mimir | Microservices mode: distributor, ingester, querier, compactor scale independently |
 | Loki | Microservices mode mirrors Mimir pattern |
 | Tempo | Distributor + ingester + querier scale independently |
 | S3 | Managed — no action required |
 
-For single-region deployments under ~10TB of telemetry data, the monolithic (single-binary) mode for Mimir/Loki/Tempo is simpler to operate. Switch to microservices mode when you need per-component scaling or multi-tenant isolation.
+This stack runs Mimir, Loki and Tempo in monolithic (single-binary) mode, one task each, which is simpler to operate for moderate volumes. See [`../runbooks/scaling.md`](../runbooks/scaling.md) for when and how to move to microservices mode.

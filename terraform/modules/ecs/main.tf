@@ -1,20 +1,79 @@
 # terraform/modules/ecs/main.tf
-# ECS Fargate task definitions and services for all LGTM components.
-# Each service gets its own task definition and task role.
-# No public IP on any task — all traffic via ALB or internal VPC.
+# ECS Fargate cluster running Grafana, Loki, Mimir and Tempo.
+#
+# - No task has a public IP; Grafana is reached only through the ALB.
+# - Loki, Mimir and Tempo register in a private Cloud Map namespace, so Grafana and
+#   collectors in the VPC find them at <service>.<namespace>.
+# - Containers run as non-root with read-only root filesystems. A short-lived "init"
+#   container writes each service's rendered config to a shared volume and gives the
+#   service user ownership of its data volume (Fargate bind mounts start out root-owned).
 
 locals {
   name_prefix = "${var.project}-${var.environment}"
+  namespace   = "${local.name_prefix}.internal"
+
+  mimir_url = "http://mimir.${local.namespace}:9009"
+  loki_url  = "http://loki.${local.namespace}:3100"
+  tempo_url = "http://tempo.${local.namespace}:3200"
+
+  init_image = "public.ecr.aws/docker/library/busybox:1.36.1"
+
+  # Loki, Mimir and Tempo share one task shape; only these details differ.
+  backends = {
+    loki = {
+      image         = "grafana/loki:${var.loki_version}"
+      config_dir    = "/etc/loki"
+      data_dir      = "/loki"
+      ports         = [3100]
+      cpu           = var.loki_cpu
+      memory        = var.loki_memory
+      task_role_arn = var.loki_task_role_arn
+      config = templatefile("${path.module}/templates/loki.yaml.tftpl", {
+        region          = var.aws_region
+        bucket          = var.loki_bucket
+        retention_hours = var.loki_retention_days * 24
+      })
+    }
+    mimir = {
+      image         = "grafana/mimir:${var.mimir_version}"
+      config_dir    = "/etc/mimir"
+      data_dir      = "/data"
+      ports         = [9009]
+      cpu           = var.mimir_cpu
+      memory        = var.mimir_memory
+      task_role_arn = var.mimir_task_role_arn
+      config = templatefile("${path.module}/templates/mimir.yaml.tftpl", {
+        region          = var.aws_region
+        bucket          = var.mimir_bucket
+        retention_hours = var.mimir_retention_days * 24
+      })
+    }
+    tempo = {
+      image         = "grafana/tempo:${var.tempo_version}"
+      config_dir    = "/etc/tempo"
+      data_dir      = "/var/tempo"
+      ports         = [3200, 4317, 4318]
+      cpu           = var.tempo_cpu
+      memory        = var.tempo_memory
+      task_role_arn = var.tempo_task_role_arn
+      config = templatefile("${path.module}/templates/tempo.yaml.tftpl", {
+        region          = var.aws_region
+        bucket          = var.tempo_bucket
+        retention_hours = var.tempo_retention_days * 24
+        mimir_url       = local.mimir_url
+      })
+    }
+  }
 }
 
-# ── ECS Cluster ───────────────────────────────────────────────────────────────
+# ── Cluster ───────────────────────────────────────────────────────────────────
 
 resource "aws_ecs_cluster" "main" {
   name = "${local.name_prefix}-cluster"
 
   setting {
     name  = "containerInsights"
-    value = "enabled"    # CloudWatch Container Insights for ECS-level metrics
+    value = "enabled"
   }
 
   tags = var.tags
@@ -31,248 +90,127 @@ resource "aws_ecs_cluster_capacity_providers" "main" {
   }
 }
 
-# ── CloudWatch Log Groups ─────────────────────────────────────────────────────
+# ── Service discovery ─────────────────────────────────────────────────────────
+
+resource "aws_service_discovery_private_dns_namespace" "main" {
+  name        = local.namespace
+  description = "Internal DNS for the ${local.name_prefix} observability backends"
+  vpc         = var.vpc_id
+  tags        = var.tags
+}
+
+resource "aws_service_discovery_service" "backend" {
+  for_each = local.backends
+  name     = each.key
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.main.id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      type = "A"
+      ttl  = 10
+    }
+  }
+
+  tags = var.tags
+}
+
+# ── Logs (KMS-encrypted) ──────────────────────────────────────────────────────
 
 resource "aws_cloudwatch_log_group" "services" {
-  for_each          = toset(["grafana", "mimir", "loki", "tempo", "agent", "alertmanager"])
+  for_each          = toset(["grafana", "loki", "mimir", "tempo"])
   name              = "/ecs/${local.name_prefix}/${each.key}"
-  retention_in_days = 30    # ECS logs — shorter retention; real logs go to Loki
+  retention_in_days = var.container_log_retention_days
   kms_key_id        = var.kms_key_arn
   tags              = var.tags
 }
 
-# ── Grafana ───────────────────────────────────────────────────────────────────
+# ── Loki, Mimir, Tempo ────────────────────────────────────────────────────────
 
-resource "aws_ecs_task_definition" "grafana" {
-  family                   = "${local.name_prefix}-grafana"
+resource "aws_ecs_task_definition" "backend" {
+  for_each = local.backends
+
+  family                   = "${local.name_prefix}-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = var.grafana_cpu
-  memory                   = var.grafana_memory
-  task_role_arn            = var.grafana_task_role_arn
+  cpu                      = each.value.cpu
+  memory                   = each.value.memory
+  task_role_arn            = each.value.task_role_arn
   execution_role_arn       = var.ecs_execution_role_arn
+
+  runtime_platform {
+    operating_system_family = "LINUX"
+    cpu_architecture        = "X86_64"
+  }
 
   container_definitions = jsonencode([
     {
-      name      = "grafana"
-      image     = "grafana/grafana:${var.grafana_version}"
-      essential = true
-      user      = "472"    # Run as grafana user, not root
-
-      portMappings = [
-        { containerPort = 3000, protocol = "tcp" }
-      ]
-
+      name                   = "init"
+      image                  = local.init_image
+      essential              = false
       readonlyRootFilesystem = true
+      command = [
+        "sh", "-c",
+        "echo \"$CONFIG_B64\" | base64 -d > /config/config.yaml && chown -R 10001:10001 /data",
+      ]
+      environment = [{ name = "CONFIG_B64", value = base64encode(each.value.config) }]
       mountPoints = [
-        { sourceVolume = "grafana-data", containerPath = "/var/lib/grafana", readOnly = false },
-        { sourceVolume = "grafana-provisioning", containerPath = "/etc/grafana/provisioning", readOnly = true }
+        { sourceVolume = "config", containerPath = "/config", readOnly = false },
+        { sourceVolume = "data", containerPath = "/data", readOnly = false },
       ]
-
-      environment = [
-        { name = "GF_SECURITY_DISABLE_GRAVATAR",            value = "true" },
-        { name = "GF_SECURITY_COOKIE_SECURE",               value = "true" },
-        { name = "GF_SECURITY_STRICT_TRANSPORT_SECURITY",   value = "true" },
-        { name = "GF_AUTH_ANONYMOUS_ENABLED",               value = "false" },
-        { name = "GF_USERS_ALLOW_SIGN_UP",                  value = "false" },
-        { name = "GF_ANALYTICS_REPORTING_ENABLED",          value = "false" },
-        { name = "GF_SERVER_DOMAIN",                        value = var.grafana_domain },
-        { name = "GF_SERVER_ROOT_URL",                      value = "https://${var.grafana_domain}" },
-        # SSO (SAML) — IdP metadata URL is not secret
-        { name = "GF_AUTH_SAML_ENABLED",                    value = tostring(var.saml_enabled) },
-        { name = "GF_AUTH_SAML_IDP_METADATA_URL",          value = var.saml_idp_metadata_url },
-        { name = "GF_AUTH_SAML_ROLE_VALUES_ADMIN",          value = var.saml_admin_group },
-        { name = "GF_AUTH_SAML_ROLE_VALUES_EDITOR",        value = var.saml_editor_group },
-      ]
-
-      # Secrets injected from Secrets Manager — never in env vars above
-      secrets = [
-        {
-          name      = "GF_DATABASE_PASSWORD"
-          valueFrom = "${var.grafana_db_secret_arn}:password::"
-        },
-        {
-          name      = "GF_SMTP_PASSWORD"
-          valueFrom = "${var.grafana_smtp_secret_arn}:password::"
-        },
-        {
-          name      = "GF_AUTH_SAML_PRIVATE_KEY_PATH"
-          valueFrom = var.grafana_saml_key_secret_arn
-        }
-      ]
-
       logConfiguration = {
         logDriver = "awslogs"
         options = {
-          awslogs-group         = aws_cloudwatch_log_group.services["grafana"].name
+          awslogs-group         = aws_cloudwatch_log_group.services[each.key].name
           awslogs-region        = var.aws_region
-          awslogs-stream-prefix = "ecs"
+          awslogs-stream-prefix = "init"
         }
       }
-
-      healthCheck = {
-        command     = ["CMD-SHELL", "wget -q --spider http://localhost:3000/api/health || exit 1"]
-        interval    = 10
-        timeout     = 5
-        retries     = 5
-        startPeriod = 30
-      }
-    }
-  ])
-
-  volume {
-    name = "grafana-data"
-    efs_volume_configuration {
-      file_system_id = var.grafana_efs_id
-      root_directory = "/grafana"
-      transit_encryption = "ENABLED"
-      authorization_config {
-        access_point_id = var.grafana_efs_access_point_id
-        iam             = "ENABLED"
-      }
-    }
-  }
-
-  volume {
-    name = "grafana-provisioning"
-    # Provisioning config from S3 or embedded in image — adjust as needed
-  }
-
-  tags = var.tags
-}
-
-resource "aws_ecs_service" "grafana" {
-  name            = "${local.name_prefix}-grafana"
-  cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.grafana.arn
-  desired_count   = var.grafana_desired_count
-
-  capacity_provider_strategy {
-    capacity_provider = "FARGATE"
-    weight            = 1
-    base              = 1
-  }
-
-  network_configuration {
-    subnets          = var.private_subnet_ids
-    security_groups  = [var.grafana_security_group_id]
-    assign_public_ip = false    # Never assign public IP to data plane services
-  }
-
-  load_balancer {
-    target_group_arn = var.grafana_target_group_arn
-    container_name   = "grafana"
-    container_port   = 3000
-  }
-
-  deployment_configuration {
-    minimum_healthy_percent = 100   # Zero-downtime deployments
-    maximum_percent         = 200
-  }
-
-  deployment_circuit_breaker {
-    enable   = true
-    rollback = true    # Auto-rollback on deployment failure
-  }
-
-  # Spread tasks across AZs for availability
-  ordered_placement_strategy {
-    type  = "spread"
-    field = "attribute:ecs.availability-zone"
-  }
-
-  enable_execute_command = false    # Disable in prod; enable temporarily for debugging only
-
-  tags = var.tags
-
-  lifecycle {
-    ignore_changes = [desired_count]    # Allow autoscaling to manage this
-  }
-}
-
-# ── Autoscaling — Grafana ─────────────────────────────────────────────────────
-
-resource "aws_appautoscaling_target" "grafana" {
-  max_capacity       = 4
-  min_capacity       = var.grafana_desired_count
-  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.grafana.name}"
-  scalable_dimension = "ecs:service:DesiredCount"
-  service_namespace  = "ecs"
-}
-
-resource "aws_appautoscaling_policy" "grafana_cpu" {
-  name               = "${local.name_prefix}-grafana-cpu-scaling"
-  policy_type        = "TargetTrackingScaling"
-  resource_id        = aws_appautoscaling_target.grafana.resource_id
-  scalable_dimension = aws_appautoscaling_target.grafana.scalable_dimension
-  service_namespace  = aws_appautoscaling_target.grafana.service_namespace
-
-  target_tracking_scaling_policy_configuration {
-    predefined_metric_specification {
-      predefined_metric_type = "ECSServiceAverageCPUUtilization"
-    }
-    target_value       = 70.0
-    scale_in_cooldown  = 300
-    scale_out_cooldown = 60
-  }
-}
-
-# ── Mimir, Loki, Tempo follow the same pattern ───────────────────────────────
-# (abbreviated for brevity — see modules/ecs/loki.tf, mimir.tf, tempo.tf)
-# Each gets: task_definition, service, autoscaling_target, autoscaling_policy
-# Key differences: image, ports, config volume, task role, security group
-
-resource "aws_ecs_task_definition" "loki" {
-  family                   = "${local.name_prefix}-loki"
-  requires_compatibilities = ["FARGATE"]
-  network_mode             = "awsvpc"
-  cpu                      = var.loki_cpu
-  memory                   = var.loki_memory
-  task_role_arn            = var.loki_task_role_arn
-  execution_role_arn       = var.ecs_execution_role_arn
-
-  container_definitions = jsonencode([
+    },
     {
-      name      = "loki"
-      image     = "grafana/loki:${var.loki_version}"
-      essential = true
-      user      = "10001"
-
-      command = ["-config.file=/etc/loki/loki-config.yml"]
-
-      portMappings = [
-        { containerPort = 3100, protocol = "tcp" }
-      ]
-
+      name                   = each.key
+      image                  = each.value.image
+      essential              = true
+      user                   = "10001"
       readonlyRootFilesystem = true
-
+      command                = ["-config.file=${each.value.config_dir}/config.yaml"]
+      dependsOn              = [{ containerName = "init", condition = "SUCCESS" }]
+      portMappings           = [for port in each.value.ports : { containerPort = port, protocol = "tcp" }]
+      mountPoints = [
+        { sourceVolume = "config", containerPath = each.value.config_dir, readOnly = true },
+        { sourceVolume = "data", containerPath = each.value.data_dir, readOnly = false },
+      ]
       logConfiguration = {
         logDriver = "awslogs"
         options = {
-          awslogs-group         = aws_cloudwatch_log_group.services["loki"].name
+          awslogs-group         = aws_cloudwatch_log_group.services[each.key].name
           awslogs-region        = var.aws_region
           awslogs-stream-prefix = "ecs"
         }
       }
-
-      healthCheck = {
-        command     = ["CMD-SHELL", "wget -q --spider http://localhost:3100/ready || exit 1"]
-        interval    = 10
-        timeout     = 5
-        retries     = 10
-        startPeriod = 45
-      }
-    }
+    },
   ])
+
+  volume {
+    name = "config"
+  }
+
+  volume {
+    name = "data"
+  }
 
   tags = var.tags
 }
 
-resource "aws_ecs_service" "loki" {
-  name            = "${local.name_prefix}-loki"
+resource "aws_ecs_service" "backend" {
+  for_each = local.backends
+
+  name            = "${local.name_prefix}-${each.key}"
   cluster         = aws_ecs_cluster.main.id
-  task_definition = aws_ecs_task_definition.loki.arn
-  desired_count   = 1
+  task_definition = aws_ecs_task_definition.backend[each.key].arn
+  desired_count   = 1 # monolithic mode: one instance; see docs/runbooks/scaling.md
+  propagate_tags  = "SERVICE"
 
   capacity_provider_strategy {
     capacity_provider = "FARGATE"
@@ -286,10 +224,22 @@ resource "aws_ecs_service" "loki" {
     assign_public_ip = false
   }
 
+  service_registries {
+    registry_arn = aws_service_discovery_service.backend[each.key].arn
+  }
+
+  # Single instance with local WAL: stop the old task before starting the new one
+  deployment_minimum_healthy_percent = 0
+  deployment_maximum_percent         = 100
+
   deployment_circuit_breaker {
     enable   = true
     rollback = true
   }
 
+  enable_execute_command = false
+
   tags = var.tags
+
+  depends_on = [aws_ecs_cluster_capacity_providers.main]
 }

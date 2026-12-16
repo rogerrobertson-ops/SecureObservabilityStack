@@ -1,15 +1,18 @@
-version: "3.9"
+# docker/docker-compose.yml
+# Secure Observability Stack: local development.
+# Same components and configuration shape as the AWS deployment, with filesystem storage
+# instead of S3 and security controls relaxed for a laptop. Not for production use.
+#
+#   docker compose -f docker/docker-compose.yml up -d
+#   ./scripts/healthcheck.sh
+#
+# Image versions match the defaults in terraform/modules/stack/variables.tf.
 
-# Secure Observability Stack — Local Development
-# Mirrors production ECS deployment with security controls relaxed for local use.
-# Do NOT use this compose file in production.
+name: secure-observability
 
 networks:
   observability:
     driver: bridge
-    ipam:
-      config:
-        - subnet: 172.20.0.0/24
 
 volumes:
   grafana-data:
@@ -17,12 +20,14 @@ volumes:
   loki-data:
   tempo-data:
   prometheus-data:
+  alertmanager-data:
+  alloy-data:
 
 services:
 
   # ── Grafana ────────────────────────────────────────────────────────────────
   grafana:
-    image: grafana/grafana:10.4.2
+    image: grafana/grafana:12.0.0
     container_name: grafana
     restart: unless-stopped
     user: "472"
@@ -30,19 +35,18 @@ services:
       - "3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: changeme_local
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-changeme_local}
       GF_SECURITY_DISABLE_GRAVATAR: "true"
-      GF_SECURITY_COOKIE_SECURE: "false"           # true in prod (HTTPS only)
+      GF_SECURITY_COOKIE_SECURE: "false"           # true in AWS, where Grafana is behind HTTPS
       GF_SECURITY_STRICT_TRANSPORT_SECURITY: "false"
       GF_AUTH_ANONYMOUS_ENABLED: "false"
       GF_USERS_ALLOW_SIGN_UP: "false"
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
-      GF_SERVER_ENABLE_GZIP: "true"
       GF_LOG_MODE: console
-      GF_LOG_LEVEL: warn
-      # Audit logging — forwarded to Loki in prod via Grafana Agent
-      GF_LOG_FILTERS: "quota:debug alerting.notifier:debug"
+      GF_LOG_LEVEL: info
+      # One log line per request, with method, path and status: feeds the Access & Security dashboard
+      GF_SERVER_ROUTER_LOGGING: "true"
     volumes:
       - grafana-data:/var/lib/grafana
       - ../grafana/provisioning:/etc/grafana/provisioning:ro
@@ -57,16 +61,14 @@ services:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
 
-  # ── Mimir (scalable Prometheus-compatible metrics) ─────────────────────────
+  # ── Mimir: long-term metrics ───────────────────────────────────────────────
   mimir:
-    image: grafana/mimir:2.12.0
+    image: grafana/mimir:2.16.0
     container_name: mimir
     restart: unless-stopped
-    command:
-      - --config.file=/etc/mimir/mimir-config.yml
-      - --target=all
+    command: ["-config.file=/etc/mimir/mimir-config.yml"]
     ports:
       - "9009:9009"
     volumes:
@@ -74,18 +76,13 @@ services:
       - mimir-data:/data
     networks:
       - observability
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9009/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
 
-  # ── Loki (log aggregation) ─────────────────────────────────────────────────
+  # ── Loki: logs ─────────────────────────────────────────────────────────────
   loki:
-    image: grafana/loki:3.0.0
+    image: grafana/loki:3.5.0
     container_name: loki
     restart: unless-stopped
-    command: -config.file=/etc/loki/loki-config.yml
+    command: ["-config.file=/etc/loki/loki-config.yml"]
     ports:
       - "3100:3100"
     volumes:
@@ -93,73 +90,80 @@ services:
       - loki-data:/loki
     networks:
       - observability
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3100/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
 
-  # ── Tempo (distributed tracing) ───────────────────────────────────────────
+  # ── Tempo: traces ──────────────────────────────────────────────────────────
+  # Tempo runs as UID 10001; this one-shot container hands it the data volume.
+  tempo-init:
+    image: grafana/tempo:2.7.2
+    user: root
+    entrypoint: ["chown", "-R", "10001:10001", "/var/tempo"]
+    volumes:
+      - tempo-data:/var/tempo
+
   tempo:
-    image: grafana/tempo:2.4.2
+    image: grafana/tempo:2.7.2
     container_name: tempo
     restart: unless-stopped
-    command: -config.file=/etc/tempo/tempo-config.yml
+    command: ["-config.file=/etc/tempo/tempo-config.yml"]
     ports:
-      - "3200:3200"    # Tempo HTTP API
-      - "4317:4317"    # OTLP gRPC ingest
-      - "4318:4318"    # OTLP HTTP ingest
+      - "3200:3200"    # query API; OTLP ingest goes through Alloy
     volumes:
       - ../tempo/tempo-config.yml:/etc/tempo/tempo-config.yml:ro
       - tempo-data:/var/tempo
     networks:
       - observability
-    healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3200/ready"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+    depends_on:
+      tempo-init:
+        condition: service_completed_successfully
 
-  # ── Prometheus (scrape + forward to Mimir) ────────────────────────────────
+  # ── Prometheus: scrapes everything, evaluates alert rules, writes to Mimir ─
   prometheus:
-    image: prom/prometheus:v2.51.2
+    image: prom/prometheus:v3.5.0
     container_name: prometheus
     restart: unless-stopped
     command:
       - --config.file=/etc/prometheus/prometheus.yml
-      - --storage.tsdb.retention.time=2h     # Short local retention; Mimir is the long store
+      - --storage.tsdb.retention.time=2h   # Mimir is the long-term store
       - --web.enable-lifecycle
     ports:
       - "9090:9090"
     volumes:
       - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     networks:
       - observability
     depends_on:
       - mimir
+      - alertmanager
 
-  # ── Grafana Agent (telemetry collector) ───────────────────────────────────
-  grafana-agent:
-    image: grafana/agent:v0.40.4
-    container_name: grafana-agent
+  # ── Alloy: container logs → Loki, OTLP traces → Tempo ─────────────────────
+  alloy:
+    image: grafana/alloy:v1.8.0
+    container_name: alloy
     restart: unless-stopped
     command:
       - run
-      - /etc/agent/agent-config.river
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "4317:4317"    # OTLP gRPC: point your apps' OpenTelemetry exporters here
+      - "4318:4318"    # OTLP HTTP
+      - "12345:12345"  # Alloy UI
     volumes:
-      - ./agent-config.river:/etc/agent/agent-config.river:ro
-      - /var/run/docker.sock:/var/run/docker.sock:ro  # Collect Docker logs
+      - ../alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - alloy-data:/var/lib/alloy/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
     networks:
       - observability
     depends_on:
       - loki
-      - mimir
       - tempo
 
-  # ── Alertmanager ──────────────────────────────────────────────────────────
+  # ── Alertmanager ───────────────────────────────────────────────────────────
   alertmanager:
-    image: prom/alertmanager:v0.27.0
+    image: prom/alertmanager:v0.28.1
     container_name: alertmanager
     restart: unless-stopped
     command:
@@ -170,12 +174,14 @@ services:
       - "9093:9093"
     volumes:
       - ../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ../alertmanager/local-secrets:/etc/alertmanager/secrets:ro
+      - alertmanager-data:/alertmanager
     networks:
       - observability
 
-  # ── Node Exporter (host metrics) ──────────────────────────────────────────
+  # ── Node exporter: host metrics ────────────────────────────────────────────
   node-exporter:
-    image: prom/node-exporter:v1.7.0
+    image: prom/node-exporter:v1.9.1
     container_name: node-exporter
     restart: unless-stopped
     pid: host
@@ -187,12 +193,13 @@ services:
       - --collector.diskstats
       - --collector.filesystem
       - --collector.netdev
+      - --collector.loadavg
     volumes:
       - /:/host:ro,rslave
     networks:
       - observability
 
-  # ── cAdvisor (container metrics) ─────────────────────────────────────────
+  # ── cAdvisor: container metrics ────────────────────────────────────────────
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.49.1
     container_name: cadvisor

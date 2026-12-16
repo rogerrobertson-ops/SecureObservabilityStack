@@ -16,4 +16,4 @@ providers:
                                 # Export changes with scripts/backup-dashboards.sh
     options:
       path: /var/lib/grafana/dashboards
-      foldersFromFilesStructure: true   # Subdirectory = Grafana folder
+      foldersFromFilesStructure: false

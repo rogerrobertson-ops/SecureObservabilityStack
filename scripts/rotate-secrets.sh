@@ -1,122 +1,89 @@
 #!/usr/bin/env bash
 # scripts/rotate-secrets.sh
-# Rotates Grafana service account API keys stored in AWS Secrets Manager.
-# Run on a schedule (recommended: every 90 days) or after a security event.
+# Rotates the Grafana service-account token used by automation and stores it in Secrets Manager.
+# Run every 90 days or after a security event.
+#
 # Usage:
-#   ./scripts/rotate-secrets.sh --environment prod
-#   ./scripts/rotate-secrets.sh --all --environment prod
+#   ./scripts/rotate-secrets.sh --environment prod [--service-account monitoring-agent]
+#
+# Order matters: the new token is created and stored before the old ones are revoked,
+# so anything reading the secret is never left without a working token.
 
 set -euo pipefail
 
 ENVIRONMENT=""
-ROTATE_ALL=false
-AWS_REGION="${AWS_REGION:-eu-north-1}"
+SERVICE_ACCOUNT="monitoring-agent"
 PROJECT="${PROJECT:-obs-stack}"
+export AWS_REGION="${AWS_REGION:-eu-north-1}"
 
 usage() {
-  echo "Usage: $0 --environment <env> [--all]"
-  echo ""
-  echo "  --environment   Environment to rotate secrets in (dev, prod)"
-  echo "  --all           Rotate all secrets (default: only Grafana API key)"
+  echo "Usage: $0 --environment <dev|prod> [--service-account <name>]"
   exit 1
 }
 
 while [[ $# -gt 0 ]]; do
   case $1 in
-    --environment) ENVIRONMENT="$2"; shift 2 ;;
-    --all)         ROTATE_ALL=true; shift ;;
-    -h|--help)     usage ;;
-    *)             echo "Unknown argument: $1"; usage ;;
+    --environment)     ENVIRONMENT="$2"; shift 2 ;;
+    --service-account) SERVICE_ACCOUNT="$2"; shift 2 ;;
+    -h|--help)         usage ;;
+    *)                 echo "Unknown argument: $1"; usage ;;
   esac
 done
+[[ -z "$ENVIRONMENT" ]] && { echo "Error: --environment is required"; usage; }
 
-[ -z "$ENVIRONMENT" ] && { echo "Error: --environment is required"; usage; }
+for tool in aws curl jq; do
+  command -v "$tool" >/dev/null || { echo "Error: $tool is not installed"; exit 1; }
+done
 
-PREFIX="${PROJECT}/${ENVIRONMENT}"
-GRAFANA_URL=$(aws ssm get-parameter --name "/${PREFIX}/grafana-url" --query 'Parameter.Value' --output text 2>/dev/null || echo "")
-GRAFANA_ADMIN_SECRET="${PREFIX}/grafana/admin-password"
+PREFIX="${PROJECT}-${ENVIRONMENT}"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+GRAFANA_URL="${GRAFANA_URL:-$(terraform -chdir="$REPO_ROOT/terraform/environments/$ENVIRONMENT" output -raw grafana_url 2>/dev/null || true)}"
+[[ -z "$GRAFANA_URL" ]] && { echo "Error: set GRAFANA_URL or run from a checkout with Terraform state"; exit 1; }
 
-echo ""
-echo "Secret rotation — ${ENVIRONMENT}"
-echo "──────────────────────────────────────────"
-echo "Project prefix: ${PREFIX}"
-echo "Region:         ${AWS_REGION}"
-echo ""
+ADMIN_SECRET="${PREFIX}/grafana/admin-password"
+TOKEN_SECRET="${PREFIX}/grafana/api-key-${SERVICE_ACCOUNT}"
 
-rotate_grafana_api_key() {
-  local service_account="$1"
-  local secret_name="${PREFIX}/grafana/api-key-${service_account}"
+echo
+echo "Rotating Grafana token for service account '${SERVICE_ACCOUNT}' (${ENVIRONMENT})"
+echo "Grafana: ${GRAFANA_URL}"
+echo
 
-  echo "  Rotating Grafana API key: ${service_account}"
+admin_pass=$(aws secretsmanager get-secret-value --secret-id "$ADMIN_SECRET" \
+  --query SecretString --output text | jq -r '.password')
+auth=(-u "admin:${admin_pass}")
 
-  # Get current Grafana admin password from Secrets Manager
-  admin_pass=$(aws secretsmanager get-secret-value \
-    --secret-id "$GRAFANA_ADMIN_SECRET" \
-    --query 'SecretString' \
-    --output text | jq -r '.password')
+sa_id=$(curl -sf "${auth[@]}" "${GRAFANA_URL}/api/serviceaccounts/search?query=${SERVICE_ACCOUNT}" \
+  | jq -r --arg name "$SERVICE_ACCOUNT" '.serviceAccounts[] | select(.name == $name) | .id' | head -n1)
+[[ -z "$sa_id" ]] && { echo "Error: service account '${SERVICE_ACCOUNT}' not found in Grafana"; exit 1; }
 
-  # Get service account ID
-  sa_id=$(curl -sf -u "admin:${admin_pass}" \
-    "${GRAFANA_URL}/api/serviceaccounts/search?query=${service_account}" \
-    | jq -r '.serviceAccounts[0].id // empty')
+old_tokens=$(curl -sf "${auth[@]}" "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens" | jq -r '.[].id')
 
-  if [ -z "$sa_id" ]; then
-    echo "  Warning: Service account '${service_account}' not found in Grafana. Skipping."
-    return
-  fi
+# 1. Create the new token
+new_token=$(curl -sf -X POST "${auth[@]}" -H "Content-Type: application/json" \
+  "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens" \
+  -d "{\"name\": \"rotated-$(date -u +%Y%m%d%H%M%S)\"}" | jq -r '.key')
+[[ -z "$new_token" || "$new_token" == "null" ]] && { echo "Error: Grafana did not return a token"; exit 1; }
 
-  # Delete existing tokens
-  existing_tokens=$(curl -sf -u "admin:${admin_pass}" \
-    "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens" \
-    | jq -r '.[].id // empty')
-
-  for token_id in $existing_tokens; do
-    curl -sf -X DELETE -u "admin:${admin_pass}" \
-      "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens/${token_id}" > /dev/null
-    echo "  Deleted old token ID: ${token_id}"
-  done
-
-  # Generate new token
-  new_token=$(curl -sf -X POST -u "admin:${admin_pass}" \
-    -H "Content-Type: application/json" \
-    "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens" \
-    -d "{\"name\": \"rotated-$(date +%Y%m%d)\", \"role\": \"Viewer\"}" \
-    | jq -r '.key')
-
-  # Store new token in Secrets Manager
-  aws secretsmanager put-secret-value \
-    --secret-id "$secret_name" \
-    --secret-string "{\"token\": \"${new_token}\", \"rotated_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
-
-  echo "  ✓ New token stored in Secrets Manager: ${secret_name}"
-}
-
-rotate_alertmanager_webhooks() {
-  echo ""
-  echo "  Alertmanager webhook rotation requires manual steps:"
-  echo "  1. Generate new webhook URL in Slack/PagerDuty"
-  echo "  2. Update Secrets Manager: aws secretsmanager put-secret-value --secret-id ${PREFIX}/alertmanager/slack-webhook --secret-string '{\"url\": \"NEW_URL\"}'"
-  echo "  3. Restart Alertmanager ECS service to pick up new webhook"
-  echo "     aws ecs update-service --cluster ${PROJECT}-${ENVIRONMENT}-cluster --service ${PROJECT}-${ENVIRONMENT}-alertmanager --force-new-deployment"
-  echo ""
-}
-
-# Always rotate Grafana API key
-if [ -n "$GRAFANA_URL" ]; then
-  rotate_grafana_api_key "monitoring-agent"
+# 2. Store it (creating the secret, encrypted with the stack's key, on first run)
+payload=$(jq -n --arg token "$new_token" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '{token: $token, rotated_at: $at}')
+if aws secretsmanager describe-secret --secret-id "$TOKEN_SECRET" >/dev/null 2>&1; then
+  aws secretsmanager put-secret-value --secret-id "$TOKEN_SECRET" --secret-string "$payload" >/dev/null
 else
-  echo "Warning: GRAFANA_URL not found in SSM. Skipping Grafana API key rotation."
-  echo "Set it with: aws ssm put-parameter --name /${PREFIX}/grafana-url --value https://your-grafana-url"
+  aws secretsmanager create-secret --name "$TOKEN_SECRET" \
+    --kms-key-id "alias/${PREFIX}-observability" --secret-string "$payload" >/dev/null
 fi
+echo "  ✓ New token stored in ${TOKEN_SECRET}"
 
-if [ "$ROTATE_ALL" = true ]; then
-  rotate_alertmanager_webhooks
-fi
+# 3. Revoke the old tokens
+for token_id in $old_tokens; do
+  curl -sf -X DELETE "${auth[@]}" "${GRAFANA_URL}/api/serviceaccounts/${sa_id}/tokens/${token_id}" >/dev/null
+  echo "  ✓ Revoked old token ${token_id}"
+done
 
-echo ""
-echo "Rotation complete. Verify secrets are working:"
-echo "  ./scripts/healthcheck.sh"
-echo ""
-echo "Document this rotation:"
-echo "  Date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-echo "  Operator: $(aws sts get-caller-identity --query 'Arn' --output text)"
+echo
+echo "Done. Record the rotation:"
+echo "  Date:     $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "  Operator: $(aws sts get-caller-identity --query Arn --output text)"
+echo
+echo "Alertmanager webhook URLs and routing keys are rotated at the provider (Slack, PagerDuty);"
+echo "update the files mounted at /etc/alertmanager/secrets and restart Alertmanager."
