@@ -1,113 +1,59 @@
 # mimir/mimir-config.yml
-# Grafana Mimir — scalable Prometheus-compatible metrics backend.
-# Runs in monolithic mode (single binary) for simplicity.
-# Switch to microservices mode when horizontal scaling is needed.
+# Grafana Mimir for the local Docker Compose stack: monolithic mode, filesystem storage.
+# The AWS deployment renders terraform/modules/ecs/templates/mimir.yaml.tftpl (S3 storage).
 
-target: all   # Monolithic mode — runs all components in one process
+target: all
+multitenancy_enabled: false
 
-# ── Server ────────────────────────────────────────────────────────────────────
 server:
   http_listen_port: 9009
   grpc_listen_port: 9095
   log_level: warn
 
-# ── Common ────────────────────────────────────────────────────────────────────
-common:
-  storage:
-    backend: filesystem     # Change to s3 in production
-    filesystem:
-      dir: /data/mimir
-    # S3 (production):
-    # backend: s3
-    # s3:
-    #   endpoint: s3.eu-north-1.amazonaws.com
-    #   region: eu-north-1
-    #   bucket_name: YOUR_MIMIR_BUCKET
-    #   sse:
-    #     type: SSE-KMS
-    #     kms_key_id: YOUR_KMS_KEY_ARN
-
-# ── Multi-tenancy ─────────────────────────────────────────────────────────────
-# Disabled for single-tenant deployments. Enable for Grafana Enterprise multi-org.
-multitenancy_enabled: false
-
-# ── Ingestion limits ──────────────────────────────────────────────────────────
-# Tune these based on your environment's cardinality.
-# High cardinality (Kubernetes, many services) may need higher limits.
-limits:
-  ingestion_rate: 30000           # samples/sec per tenant
-  ingestion_burst_size: 200000
-  max_label_names_per_series: 30
-  max_label_value_length: 2048
-  max_global_series_per_user: 1500000
-  # Retention (overrides per-tenant if needed)
-  compactor_blocks_retention_period: 90d
-
-# ── Blocks storage ────────────────────────────────────────────────────────────
 blocks_storage:
   backend: filesystem
   filesystem:
-    dir: /data/mimir/blocks
+    dir: /data/blocks
   bucket_store:
-    sync_dir: /data/mimir/tsdb-sync
+    sync_dir: /data/tsdb-sync
   tsdb:
-    dir: /data/mimir/tsdb
-    retention_period: 2h          # Local retention — long-term in object storage
+    dir: /data/tsdb
 
-# ── Compactor ─────────────────────────────────────────────────────────────────
+ruler_storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/rules
+
 compactor:
-  data_dir: /data/mimir/compactor
+  data_dir: /data/compactor
   sharding_ring:
     kvstore:
       store: memberlist
 
-# ── Distributor ───────────────────────────────────────────────────────────────
 distributor:
   ring:
     instance_addr: 127.0.0.1
     kvstore:
       store: memberlist
 
-# ── Ingester ─────────────────────────────────────────────────────────────────
 ingester:
   ring:
     instance_addr: 127.0.0.1
     kvstore:
       store: memberlist
-    replication_factor: 1         # Increase to 3 for HA in production
+    replication_factor: 1 # 3 for HA in microservices mode
 
-# ── Store Gateway ─────────────────────────────────────────────────────────────
 store_gateway:
   sharding_ring:
     replication_factor: 1
-    kvstore:
-      store: memberlist
 
-# ── Ruler (recording & alerting rules) ───────────────────────────────────────
-ruler:
-  alertmanager_url: http://alertmanager:9093
-  ring:
-    kvstore:
-      store: memberlist
-  rule_path: /data/mimir/rules-temp
+# Per-tenant limits; raise for high-cardinality environments such as large Kubernetes clusters
+limits:
+  ingestion_rate: 30000
+  ingestion_burst_size: 200000
+  max_label_names_per_series: 30
+  max_global_series_per_user: 1500000
+  compactor_blocks_retention_period: 2160h # 90 days
 
-ruler_storage:
-  backend: filesystem
-  filesystem:
-    dir: /data/mimir/rules
-
-# ── Query range (caching for faster dashboard loads) ─────────────────────────
-query_range:
-  align_queries_with_step: true
-  cache_results: true
-  results_cache:
-    cache:
-      enable_fifocache: true
-      fifocache:
-        max_size_bytes: 1073741824  # 1 GiB
-        validity: 10m
-
-# ── Memberlist (gossip — used in monolithic mode for ring coordination) ───────
-memberlist:
-  join_members:
-    - localhost
+usage_stats:
+  enabled: false

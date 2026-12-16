@@ -21,7 +21,6 @@ datasources:
     jsonData:
       httpMethod: POST
       prometheusType: Mimir
-      prometheusVersion: "2.9.0"
       timeInterval: "15s"
       exemplarTraceIdDestinations:
         - name: traceID
@@ -44,10 +43,6 @@ datasources:
           url: "$${__value.raw}"
           datasourceUid: tempo
           urlDisplayLabel: "View trace in Tempo"
-        # Extract request ID for correlation
-        - matcherRegex: "requestId=(\\w+-\\w+-\\w+-\\w+-\\w+)"
-          name: RequestID
-          url: ""
     version: 1
     editable: false
 

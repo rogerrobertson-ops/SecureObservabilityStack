@@ -1,0 +1,45 @@
+# Loki, single-binary mode on ECS with S3 storage. Rendered by Terraform.
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: info
+
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+  storage:
+    s3:
+      region: ${region}
+      bucketnames: ${bucket}
+
+schema_config:
+  configs:
+    - from: "2024-01-01"
+      store: tsdb
+      object_store: s3
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  retention_period: ${retention_hours}h
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  max_label_names_per_series: 15
+  max_entries_limit_per_query: 5000
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: s3
+
+analytics:
+  reporting_enabled: false

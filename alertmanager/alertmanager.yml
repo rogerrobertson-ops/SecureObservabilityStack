@@ -1,81 +1,73 @@
 # alertmanager/alertmanager.yml
-# Alert routing: critical → PagerDuty, warning → Slack, security → dedicated channel.
-# Each receiver uses its own credential — no shared secrets.
+# Routing: security alerts → dedicated Slack channel (and PagerDuty if critical),
+# other critical → PagerDuty, warnings → Slack, info → low-priority channel.
+#
+# Credentials are read from files, one per destination, so each can be rotated and
+# access-controlled on its own. Alertmanager does not expand ${ENV} variables in its config.
+# Locally, docker-compose mounts alertmanager/local-secrets (placeholder values that go nowhere).
+# In production, mount the real values from a secrets manager at /etc/alertmanager/secrets.
 
 global:
   resolve_timeout: 5m
-  # SMTP for email fallback (credentials via Secrets Manager in production)
-  smtp_from: "alerts@yourdomain.com"
-  smtp_smarthost: "smtp.example.com:587"
-  smtp_require_tls: true
 
-# ── Routing tree ──────────────────────────────────────────────────────────────
 route:
-  receiver: "slack-warnings"
+  receiver: slack-warnings
   group_by: ["alertname", "cluster", "service"]
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 4h
 
   routes:
-    # Security alerts — highest priority, separate channel
+    # Security alerts: own channel, faster repeat. continue=true so critical ones also page.
     - matchers:
-        - severity =~ "critical|warning"
         - category = "security"
-      receiver: "slack-security"
+      receiver: slack-security
       group_wait: 10s
       repeat_interval: 1h
-      continue: true            # Also page if critical
+      continue: true
 
-    # Critical alerts → PagerDuty (wake someone up)
     - matchers:
         - severity = "critical"
-      receiver: "pagerduty-critical"
+      receiver: pagerduty-critical
       group_wait: 10s
       repeat_interval: 1h
 
-    # Warning alerts → Slack
     - matchers:
         - severity = "warning"
-      receiver: "slack-warnings"
+      receiver: slack-warnings
 
-    # Info / low-priority
     - matchers:
         - severity = "info"
-      receiver: "slack-info"
+      receiver: slack-info
       group_wait: 5m
       repeat_interval: 24h
 
-# ── Inhibition rules ──────────────────────────────────────────────────────────
 inhibit_rules:
-  # Suppress warnings when a critical for the same service is already firing
+  # A critical alert silences the matching warning for the same service
   - source_matchers:
       - severity = "critical"
     target_matchers:
       - severity = "warning"
     equal: ["alertname", "cluster", "service"]
 
-# ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
-
-  - name: "pagerduty-critical"
+  - name: pagerduty-critical
     pagerduty_configs:
-      - routing_key: "${PAGERDUTY_ROUTING_KEY}"    # From Secrets Manager in prod
-        description: "{{ range .Alerts }}{{ .Annotations.summary }}\n{{ end }}"
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty-routing-key
+        description: '{{ range .Alerts }}{{ .Annotations.summary }} {{ end }}'
+        severity: critical
+        client: Secure Observability Stack
         details:
-          cluster: "{{ .GroupLabels.cluster }}"
-          service: "{{ .GroupLabels.service }}"
-          runbook: "{{ (index .Alerts 0).Annotations.runbook_url }}"
-        severity: "critical"
-        client: "Secure Observability Stack"
-        client_url: "https://grafana.yourdomain.com"
+          cluster: '{{ .GroupLabels.cluster }}'
+          service: '{{ .GroupLabels.service }}'
+          runbook: '{{ (index .Alerts 0).Annotations.runbook_url }}'
 
-  - name: "slack-warnings"
+  - name: slack-warnings
     slack_configs:
-      - api_url: "${SLACK_WEBHOOK_WARNINGS}"       # From Secrets Manager in prod
+      - api_url_file: /etc/alertmanager/secrets/slack-warnings-webhook-url
         channel: "#alerts-warning"
         send_resolved: true
-        title: "{{ .GroupLabels.alertname }}"
+        title: '{{ .GroupLabels.alertname }}'
         text: |
           *Environment:* {{ .GroupLabels.cluster }}
           *Service:* {{ .GroupLabels.service }}
@@ -86,23 +78,23 @@ receivers:
           {{ end }}
         color: '{{ if eq .Status "firing" }}danger{{ else }}good{{ end }}'
 
-  - name: "slack-security"
+  - name: slack-security
     slack_configs:
-      - api_url: "${SLACK_WEBHOOK_SECURITY}"       # Separate credential for security channel
+      - api_url_file: /etc/alertmanager/secrets/slack-security-webhook-url
         channel: "#alerts-security"
         send_resolved: true
-        title: ":lock: Security Alert: {{ .GroupLabels.alertname }}"
+        title: ':lock: Security alert: {{ .GroupLabels.alertname }}'
         text: |
           *Severity:* {{ (index .Alerts 0).Labels.severity }}
-          *Category:* {{ (index .Alerts 0).Labels.category }}
           {{ range .Alerts }}
           *Summary:* {{ .Annotations.summary }}
+          *Description:* {{ .Annotations.description }}
           {{ end }}
 
-  - name: "slack-info"
+  - name: slack-info
     slack_configs:
-      - api_url: "${SLACK_WEBHOOK_WARNINGS}"
+      - api_url_file: /etc/alertmanager/secrets/slack-warnings-webhook-url
         channel: "#alerts-info"
         send_resolved: false
-        title: "ℹ️ {{ .GroupLabels.alertname }}"
-        text: "{{ range .Alerts }}{{ .Annotations.summary }}{{ end }}"
+        title: '{{ .GroupLabels.alertname }}'
+        text: '{{ range .Alerts }}{{ .Annotations.summary }} {{ end }}'

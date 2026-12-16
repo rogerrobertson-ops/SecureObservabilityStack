@@ -10,7 +10,7 @@
 All stateful data lives in S3 with versioning enabled. ECS Fargate tasks are stateless — they can be recreated at any time. Grafana's state (dashboards, users, alert rules) is stored in:
 
 1. **Provisioned dashboards** — JSON in this git repo (zero data loss)
-2. **Grafana SQLite/RDS** — user-created dashboards, alert history
+2. **Grafana PostgreSQL (RDS)** — users, folders, UI-created dashboards, alert state. Automated backups (7 days dev, 14 days prod); Multi-AZ in prod
 3. **S3 (Mimir)** — metrics data, last 90 days
 4. **S3 (Loki)** — log data, last 90 days
 5. **S3 (Tempo)** — trace data, last 14 days

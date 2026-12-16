@@ -4,7 +4,7 @@ Contributions are welcome. This project follows a few conventions worth reading 
 
 ## What this project is
 
-A **production-ready reference implementation**, not a tutorial. Every file in this repo should be something you'd be comfortable deploying in a real environment. That means:
+A **reference implementation**, not a tutorial. Every file in this repo should be something you'd be comfortable deploying in a real environment. That means:
 
 - Security controls are not optional. Don't open PRs that weaken them.
 - Configuration should be explained. If a setting isn't obvious, add a comment.
@@ -13,8 +13,8 @@ A **production-ready reference implementation**, not a tutorial. Every file in t
 ## Setting up locally
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/secure-observability-stack
-cd secure-observability-stack
+git clone https://github.com/rogerrobertson-ops/SecureObservabilityStack.git
+cd SecureObservabilityStack
 docker compose -f docker/docker-compose.yml up -d
 ./scripts/healthcheck.sh
 ```
@@ -29,13 +29,13 @@ docker compose -f docker/docker-compose.yml up -d
 
 ### Medium value
 - Additional Alertmanager receivers (Opsgenie, Microsoft Teams, email)
-- Grafana Agent River config examples for common platforms (Kubernetes, ECS, bare metal)
+- Grafana Alloy config examples for common platforms (Kubernetes, ECS, bare metal)
 - PromQL recording rules for common dashboards
 
 ## Pull request checklist
 
-- [ ] `docker compose up` still works end-to-end
-- [ ] `./scripts/healthcheck.sh` exits 0
+- [ ] CI is green: Terraform fmt/validate, config checks (promtool, amtool, Loki, Alloy) and the end-to-end stack test
+- [ ] `docker compose -f docker/docker-compose.yml up -d` and `./scripts/healthcheck.sh` pass locally
 - [ ] New Terraform resources have appropriate tags
 - [ ] No secrets or credentials committed (check with `git grep -i 'password\|secret\|key' -- '*.tf' '*.yml' '*.yaml'`)
 - [ ] New IAM policies follow least-privilege (no `*` actions or resources without justification)

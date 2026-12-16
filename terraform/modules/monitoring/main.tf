@@ -1,26 +1,38 @@
 # terraform/modules/monitoring/main.tf
-# CloudTrail audit logging, KMS key management, S3 storage buckets.
-# This module is the security foundation — deploy it first.
+# Security foundation: KMS key, S3 storage, CloudTrail audit trail.
+# Deployed before everything else; other modules use its key and bucket ARNs.
 
 locals {
   name_prefix = "${var.project}-${var.environment}"
+  # Bucket names are global, so include the account ID to avoid collisions
+  bucket_prefix = "${local.name_prefix}-${var.aws_account_id}"
+
+  telemetry_buckets = {
+    mimir = "${local.bucket_prefix}-mimir"
+    loki  = "${local.bucket_prefix}-loki"
+    tempo = "${local.bucket_prefix}-tempo"
+  }
+  # Every bucket encrypted with the customer managed key (ALB logs are separate: ELB can only write SSE-S3)
+  kms_buckets = merge(local.telemetry_buckets, { trail = "${local.bucket_prefix}-cloudtrail" })
+
+  trail_name = "${local.name_prefix}-trail"
+  trail_arn  = "arn:aws:cloudtrail:${var.aws_region}:${var.aws_account_id}:trail/${local.trail_name}"
 }
 
-# ── KMS Customer Managed Key ──────────────────────────────────────────────────
-# Single CMK for all observability storage (Mimir, Loki, Tempo, Secrets Manager).
-# Rotation enabled — AWS handles automatic annual rotation.
+# ── KMS customer managed key ──────────────────────────────────────────────────
+# One key for telemetry storage, CloudTrail, CloudWatch Logs, Secrets Manager, RDS and SNS.
+# Automatic annual rotation. IAM policies on each role decide who may use it; the key policy
+# delegates to IAM and adds the AWS service principals that need it.
 
 resource "aws_kms_key" "observability" {
   description             = "${local.name_prefix} observability stack encryption key"
-  deletion_window_in_days = 14     # Safety window before permanent deletion
+  deletion_window_in_days = 30
   enable_key_rotation     = true
-  multi_region            = false  # Single-region; adjust for DR requirements
-
-  policy = data.aws_iam_policy_document.kms_key_policy.json
+  policy                  = data.aws_iam_policy_document.kms_key_policy.json
 
   tags = merge(var.tags, {
     Name    = "${local.name_prefix}-observability-key"
-    Purpose = "observability-storage-encryption"
+    Purpose = "observability-encryption"
   })
 }
 
@@ -30,104 +42,95 @@ resource "aws_kms_alias" "observability" {
 }
 
 data "aws_iam_policy_document" "kms_key_policy" {
-  # Root account: full key management
+  # Lets IAM policies in this account grant use of the key (the standard key administration pattern)
   statement {
-    sid    = "RootAccountFullAccess"
-    effect = "Allow"
+    sid       = "EnableIAMPolicies"
+    actions   = ["kms:*"]
+    resources = ["*"]
     principals {
       type        = "AWS"
       identifiers = ["arn:aws:iam::${var.aws_account_id}:root"]
     }
-    actions   = ["kms:*"]
-    resources = ["*"]
   }
 
-  # ECS task roles: encrypt/decrypt for S3 and Secrets Manager only
   statement {
-    sid    = "ECSTasksEncryptDecrypt"
-    effect = "Allow"
-    principals {
-      type = "AWS"
-      identifiers = [
-        var.mimir_task_role_arn,
-        var.loki_task_role_arn,
-        var.tempo_task_role_arn,
-        var.grafana_task_role_arn,
-      ]
-    }
-    actions = [
-      "kms:Decrypt",
-      "kms:GenerateDataKey",
-      "kms:DescribeKey"
-    ]
+    sid       = "CloudTrailEncryptLogs"
+    actions   = ["kms:GenerateDataKey*"]
     resources = ["*"]
-    condition {
-      test     = "StringEquals"
-      variable = "kms:ViaService"
-      values = [
-        "s3.${var.aws_region}.amazonaws.com",
-        "secretsmanager.${var.aws_region}.amazonaws.com"
-      ]
-    }
-  }
-
-  # CloudTrail: encrypt trail logs
-  statement {
-    sid    = "CloudTrailEncrypt"
-    effect = "Allow"
     principals {
       type        = "Service"
       identifiers = ["cloudtrail.amazonaws.com"]
     }
-    actions   = ["kms:GenerateDataKey*"]
-    resources = ["*"]
     condition {
       test     = "StringLike"
       variable = "kms:EncryptionContext:aws:cloudtrail:arn"
       values   = ["arn:aws:cloudtrail:*:${var.aws_account_id}:trail/*"]
     }
-  }
-}
-
-# ── S3 Buckets ────────────────────────────────────────────────────────────────
-
-# Helper: enforce secure transport on all bucket policies
-data "aws_iam_policy_document" "deny_non_https" {
-  statement {
-    sid    = "DenyNonHTTPS"
-    effect = "Deny"
-    principals {
-      type        = "*"
-      identifiers = ["*"]
-    }
-    actions   = ["s3:*"]
-    resources = ["*"]
     condition {
-      test     = "Bool"
-      variable = "aws:SecureTransport"
-      values   = ["false"]
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.trail_arn]
+    }
+  }
+
+  statement {
+    sid       = "CloudTrailDescribeKey"
+    actions   = ["kms:DescribeKey"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudtrail.amazonaws.com"]
+    }
+  }
+
+  # Encrypted CloudWatch log groups (ECS container logs, VPC flow logs)
+  statement {
+    sid = "CloudWatchLogs"
+    actions = [
+      "kms:Encrypt*",
+      "kms:Decrypt*",
+      "kms:ReEncrypt*",
+      "kms:GenerateDataKey*",
+      "kms:Describe*",
+    ]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["logs.${var.aws_region}.amazonaws.com"]
+    }
+    condition {
+      test     = "ArnLike"
+      variable = "kms:EncryptionContext:aws:logs:arn"
+      values   = ["arn:aws:logs:${var.aws_region}:${var.aws_account_id}:log-group:*"]
+    }
+  }
+
+  # EventBridge publishing security events to the encrypted SNS topic
+  statement {
+    sid       = "EventBridgeToEncryptedSNS"
+    actions   = ["kms:Decrypt", "kms:GenerateDataKey*"]
+    resources = ["*"]
+    principals {
+      type        = "Service"
+      identifiers = ["events.amazonaws.com"]
     }
   }
 }
 
-locals {
-  buckets = {
-    mimir = "${local.name_prefix}-mimir-metrics"
-    loki  = "${local.name_prefix}-loki-logs"
-    tempo = "${local.name_prefix}-tempo-traces"
-    trail = "${local.name_prefix}-cloudtrail"
-  }
-}
+# ── S3 buckets ────────────────────────────────────────────────────────────────
 
 resource "aws_s3_bucket" "observability" {
-  for_each = local.buckets
+  for_each = local.kms_buckets
   bucket   = each.value
-  tags     = merge(var.tags, { Purpose = each.key })
+
+  # Object Lock can only be switched on when a bucket is created
+  object_lock_enabled = each.key == "trail"
+
+  tags = merge(var.tags, { Name = each.value, Purpose = each.key })
 }
 
-# Block all public access — no exceptions
 resource "aws_s3_bucket_public_access_block" "observability" {
-  for_each = local.buckets
+  for_each = local.kms_buckets
   bucket   = aws_s3_bucket.observability[each.key].id
 
   block_public_acls       = true
@@ -136,9 +139,16 @@ resource "aws_s3_bucket_public_access_block" "observability" {
   restrict_public_buckets = true
 }
 
-# KMS encryption on all buckets
+resource "aws_s3_bucket_ownership_controls" "observability" {
+  for_each = local.kms_buckets
+  bucket   = aws_s3_bucket.observability[each.key].id
+  rule {
+    object_ownership = "BucketOwnerEnforced" # ACLs disabled
+  }
+}
+
 resource "aws_s3_bucket_server_side_encryption_configuration" "observability" {
-  for_each = local.buckets
+  for_each = local.kms_buckets
   bucket   = aws_s3_bucket.observability[each.key].id
 
   rule {
@@ -146,13 +156,12 @@ resource "aws_s3_bucket_server_side_encryption_configuration" "observability" {
       sse_algorithm     = "aws:kms"
       kms_master_key_id = aws_kms_key.observability.arn
     }
-    bucket_key_enabled = true    # Reduces KMS API call costs significantly
+    bucket_key_enabled = true # far fewer KMS requests, lower cost
   }
 }
 
-# Versioning — allows recovery from accidental deletes
 resource "aws_s3_bucket_versioning" "observability" {
-  for_each = local.buckets
+  for_each = local.kms_buckets
   bucket   = aws_s3_bucket.observability[each.key].id
 
   versioning_configuration {
@@ -160,65 +169,265 @@ resource "aws_s3_bucket_versioning" "observability" {
   }
 }
 
-# Lifecycle — transition old data to cheaper storage classes
+# Telemetry tiering. Loki, Mimir and Tempo compactors delete data past retention themselves.
 resource "aws_s3_bucket_lifecycle_configuration" "telemetry" {
-  for_each = { for k, v in local.buckets : k => v if k != "trail" }
+  for_each = local.telemetry_buckets
   bucket   = aws_s3_bucket.observability[each.key].id
 
   rule {
     id     = "telemetry-tiering"
     status = "Enabled"
 
+    filter {}
+
     transition {
       days          = 30
-      storage_class = "STANDARD_IA"    # Infrequent access after 30 days
+      storage_class = "STANDARD_IA"
     }
 
     transition {
       days          = 90
-      storage_class = "GLACIER_IR"     # Archive after 90 days
+      storage_class = "GLACIER_IR" # instant retrieval, so queries over old data still work
     }
 
     noncurrent_version_expiration {
-      noncurrent_days = 7              # Clean up old versions quickly
+      noncurrent_days = 7
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
     }
   }
+
+  depends_on = [aws_s3_bucket_versioning.observability]
 }
 
-# CloudTrail bucket: Object Lock (WORM) for immutable audit logs
+# CloudTrail bucket: Object Lock (WORM). In GOVERNANCE mode nobody can delete or overwrite
+# log files for the retention period without the s3:BypassGovernanceRetention permission.
 resource "aws_s3_bucket_object_lock_configuration" "trail" {
   bucket = aws_s3_bucket.observability["trail"].id
 
   rule {
     default_retention {
       mode = "GOVERNANCE"
-      days = 365    # 1 year immutable retention — adjust for compliance requirement
+      days = var.audit_log_retention_days
     }
   }
+
+  depends_on = [aws_s3_bucket_versioning.observability]
+}
+
+# ── Bucket policies: TLS only, plus CloudTrail delivery on the trail bucket ───
+
+data "aws_iam_policy_document" "telemetry_bucket" {
+  for_each = local.telemetry_buckets
+
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.observability[each.key].arn,
+      "${aws_s3_bucket.observability[each.key].arn}/*",
+    ]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "telemetry" {
+  for_each = local.telemetry_buckets
+  bucket   = aws_s3_bucket.observability[each.key].id
+  policy   = data.aws_iam_policy_document.telemetry_bucket[each.key].json
+
+  depends_on = [aws_s3_bucket_public_access_block.observability]
+}
+
+data "aws_iam_policy_document" "trail_bucket" {
+  statement {
+    sid       = "AWSCloudTrailAclCheck"
+    actions   = ["s3:GetBucketAcl"]
+    resources = [aws_s3_bucket.observability["trail"].arn]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudtrail.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.trail_arn]
+    }
+  }
+
+  statement {
+    sid       = "AWSCloudTrailWrite"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.observability["trail"].arn}/AWSLogs/${var.aws_account_id}/*"]
+    principals {
+      type        = "Service"
+      identifiers = ["cloudtrail.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "s3:x-amz-acl"
+      values   = ["bucket-owner-full-control"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceArn"
+      values   = [local.trail_arn]
+    }
+  }
+
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.observability["trail"].arn,
+      "${aws_s3_bucket.observability["trail"].arn}/*",
+    ]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "trail" {
+  bucket = aws_s3_bucket.observability["trail"].id
+  policy = data.aws_iam_policy_document.trail_bucket.json
+
+  depends_on = [aws_s3_bucket_public_access_block.observability]
+}
+
+# ── ALB access log bucket ─────────────────────────────────────────────────────
+# Elastic Load Balancing can only deliver to buckets encrypted with SSE-S3, so this
+# bucket is separate from the KMS-encrypted ones.
+
+data "aws_elb_service_account" "main" {}
+
+resource "aws_s3_bucket" "alb_logs" {
+  bucket = "${local.bucket_prefix}-alb-logs"
+  tags   = merge(var.tags, { Name = "${local.bucket_prefix}-alb-logs", Purpose = "alb-access-logs" })
+}
+
+resource "aws_s3_bucket_public_access_block" "alb_logs" {
+  bucket                  = aws_s3_bucket.alb_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_ownership_controls" "alb_logs" {
+  bucket = aws_s3_bucket.alb_logs.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "alb_logs" {
+  bucket = aws_s3_bucket.alb_logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "alb_logs" {
+  bucket = aws_s3_bucket.alb_logs.id
+
+  rule {
+    id     = "expire-access-logs"
+    status = "Enabled"
+    filter {}
+    expiration {
+      days = var.alb_log_retention_days
+    }
+  }
+}
+
+data "aws_iam_policy_document" "alb_logs" {
+  # Regions launched before August 2022 deliver from the regional ELB account...
+  statement {
+    sid       = "ELBAccountDelivery"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.alb_logs.arn}/alb/AWSLogs/${var.aws_account_id}/*"]
+    principals {
+      type        = "AWS"
+      identifiers = [data.aws_elb_service_account.main.arn]
+    }
+  }
+
+  # ...newer regions use the log delivery service principal
+  statement {
+    sid       = "ELBServiceDelivery"
+    actions   = ["s3:PutObject"]
+    resources = ["${aws_s3_bucket.alb_logs.arn}/alb/AWSLogs/${var.aws_account_id}/*"]
+    principals {
+      type        = "Service"
+      identifiers = ["logdelivery.elasticloadbalancing.amazonaws.com"]
+    }
+  }
+
+  statement {
+    sid     = "DenyInsecureTransport"
+    effect  = "Deny"
+    actions = ["s3:*"]
+    resources = [
+      aws_s3_bucket.alb_logs.arn,
+      "${aws_s3_bucket.alb_logs.arn}/*",
+    ]
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+    condition {
+      test     = "Bool"
+      variable = "aws:SecureTransport"
+      values   = ["false"]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "alb_logs" {
+  bucket     = aws_s3_bucket.alb_logs.id
+  policy     = data.aws_iam_policy_document.alb_logs.json
+  depends_on = [aws_s3_bucket_public_access_block.alb_logs]
 }
 
 # ── CloudTrail ────────────────────────────────────────────────────────────────
 
 resource "aws_cloudtrail" "main" {
-  name                          = "${local.name_prefix}-trail"
+  name                          = local.trail_name
   s3_bucket_name                = aws_s3_bucket.observability["trail"].id
   include_global_service_events = true
-  is_multi_region_trail         = true     # Capture all regions, not just current
-  enable_log_file_validation    = true     # Detect log tampering
+  is_multi_region_trail         = true # all regions, not just this one
+  enable_log_file_validation    = true # digest files detect tampering
   kms_key_id                    = aws_kms_key.observability.arn
 
   event_selector {
     read_write_type           = "All"
     include_management_events = true
 
-    # Log S3 data events for all observability buckets
+    # Data events: who read or wrote telemetry objects
     data_resource {
-      type = "AWS::S3::Object"
-      values = [
-        "${aws_s3_bucket.observability["mimir"].arn}/",
-        "${aws_s3_bucket.observability["loki"].arn}/",
-        "${aws_s3_bucket.observability["tempo"].arn}/",
-      ]
+      type   = "AWS::S3::Object"
+      values = [for key in keys(local.telemetry_buckets) : "${aws_s3_bucket.observability[key].arn}/"]
     }
   }
 
@@ -226,55 +435,6 @@ resource "aws_cloudtrail" "main" {
 
   depends_on = [
     aws_s3_bucket_policy.trail,
-    aws_s3_bucket_public_access_block.observability,
+    aws_s3_bucket_server_side_encryption_configuration.observability,
   ]
-}
-
-# CloudTrail needs specific bucket policy to write to S3
-resource "aws_s3_bucket_policy" "trail" {
-  bucket = aws_s3_bucket.observability["trail"].id
-
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "AWSCloudTrailAclCheck"
-        Effect = "Allow"
-        Principal = { Service = "cloudtrail.amazonaws.com" }
-        Action   = "s3:GetBucketAcl"
-        Resource = aws_s3_bucket.observability["trail"].arn
-        Condition = {
-          StringEquals = {
-            "aws:SourceArn" = "arn:aws:cloudtrail:${var.aws_region}:${var.aws_account_id}:trail/${local.name_prefix}-trail"
-          }
-        }
-      },
-      {
-        Sid    = "AWSCloudTrailWrite"
-        Effect = "Allow"
-        Principal = { Service = "cloudtrail.amazonaws.com" }
-        Action   = "s3:PutObject"
-        Resource = "${aws_s3_bucket.observability["trail"].arn}/AWSLogs/${var.aws_account_id}/*"
-        Condition = {
-          StringEquals = {
-            "s3:x-amz-acl" = "bucket-owner-full-control"
-            "aws:SourceArn" = "arn:aws:cloudtrail:${var.aws_region}:${var.aws_account_id}:trail/${local.name_prefix}-trail"
-          }
-        }
-      },
-      {
-        Sid    = "DenyNonHTTPS"
-        Effect = "Deny"
-        Principal = "*"
-        Action   = "s3:*"
-        Resource = [
-          aws_s3_bucket.observability["trail"].arn,
-          "${aws_s3_bucket.observability["trail"].arn}/*"
-        ]
-        Condition = {
-          Bool = { "aws:SecureTransport" = "false" }
-        }
-      }
-    ]
-  })
 }

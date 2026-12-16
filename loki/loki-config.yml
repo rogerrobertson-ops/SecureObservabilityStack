@@ -1,8 +1,9 @@
 # loki/loki-config.yml
-# Production-oriented Loki configuration.
-# Local dev: storage.type = filesystem. AWS: storage.type = s3.
+# Loki for the local Docker Compose stack: single binary, filesystem storage.
+# The AWS deployment renders terraform/modules/ecs/templates/loki.yaml.tftpl instead,
+# which is the same configuration with S3 storage.
 
-auth_enabled: false   # Set true for multi-tenant (Grafana Enterprise)
+auth_enabled: false # single tenant; enable for multi-tenant setups
 
 server:
   http_listen_port: 3100
@@ -10,77 +11,53 @@ server:
   log_level: warn
 
 common:
+  instance_addr: 127.0.0.1
   path_prefix: /loki
   replication_factor: 1
-
-# ── Ingestion limits ──────────────────────────────────────────────────────────
-# Protects against runaway log volume from a single service.
-limits_config:
-  ingestion_rate_mb: 16
-  ingestion_burst_size_mb: 32
-  max_label_names_per_series: 15    # Enforce low cardinality discipline
-  max_label_value_length: 2048
-  max_entries_limit_per_query: 5000
-  retention_period: 90d             # Adjust per compliance requirement
-
-# ── Storage ───────────────────────────────────────────────────────────────────
-storage_config:
-  # Local filesystem (dev only)
-  filesystem:
-    directory: /loki/chunks
-
-  # AWS S3 (production — controlled via environment variable overlay)
-  # aws:
-  #   s3: s3://YOUR_BUCKET/loki
-  #   region: eu-north-1
-  #   sse_encryption: true          # KMS encryption enforced at bucket policy level
-  #   insecure: false
-
-  boltdb_shipper:
-    active_index_directory: /loki/index
-    cache_location: /loki/cache
-    shared_store: filesystem        # Change to s3 in production
-
-schema_config:
-  configs:
-    - from: 2024-01-01
-      store: boltdb-shipper
-      object_store: filesystem      # Change to aws in production
-      schema: v12
-      index:
-        prefix: loki_index_
-        period: 24h
-
-# ── Compactor — handles retention enforcement ─────────────────────────────────
-compactor:
-  working_directory: /loki/compactor
-  shared_store: filesystem
-  compaction_interval: 10m
-  retention_enabled: true
-  retention_delete_delay: 2h
-  retention_delete_worker_count: 150
-
-# ── Query performance ─────────────────────────────────────────────────────────
-query_range:
-  results_cache:
-    cache:
-      enable_fifocache: true
-      fifocache:
-        max_size_bytes: 500MB
-        validity: 24h
-
-querier:
-  max_concurrent: 20
-
-# ── Ruler (alerting from logs) ────────────────────────────────────────────────
-ruler:
-  storage:
-    type: local
-    local:
-      directory: /loki/rules
-  rule_path: /loki/rules-temp
-  alertmanager_url: http://alertmanager:9093
   ring:
     kvstore:
       store: inmemory
-  enable_api: true
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+
+schema_config:
+  configs:
+    - from: "2024-01-01"
+      store: tsdb # TSDB index, schema v13: required for structured metadata in Loki 3
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+# Protects the stack from runaway log volume from a single source
+limits_config:
+  ingestion_rate_mb: 16
+  ingestion_burst_size_mb: 32
+  max_label_names_per_series: 15 # keep label cardinality low
+  max_label_value_length: 2048
+  max_entries_limit_per_query: 5000
+  retention_period: 168h # 7 days locally; production retention is set in Terraform
+
+# The compactor applies retention and deletes expired data
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  delete_request_store: filesystem
+
+query_range:
+  results_cache:
+    cache:
+      embedded_cache:
+        enabled: true
+        max_size_mb: 100
+
+ruler:
+  alertmanager_url: http://alertmanager:9093
+
+analytics:
+  reporting_enabled: false

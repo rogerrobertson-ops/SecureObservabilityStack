@@ -60,10 +60,10 @@ Check items off as you verify them — don't assume defaults are secure.
 - [ ] `GF_SECURITY_COOKIE_SECURE = true` (requires HTTPS)
 - [ ] `GF_ANALYTICS_REPORTING_ENABLED = false`
 - [ ] `GF_ANALYTICS_CHECK_FOR_UPDATES = false`
-- [ ] SSO (SAML/OIDC) is the **only** login method in production — local accounts disabled
+- [ ] SSO (OpenID Connect) is the normal login method in production; the generated `admin` account is break-glass only and its password stays in Secrets Manager
 - [ ] Default role for new SSO users is **Viewer** (not Editor or Admin)
 - [ ] Admin access requires explicit AD group membership
-- [ ] Grafana audit logging is enabled and forwarding to Loki
+- [ ] Grafana router logging is on and Alloy is shipping Grafana's logs to Loki (the "Grafana Access & Security" dashboard shows data)
 - [ ] Datasource credentials use **least-privilege read-only** service accounts
 - [ ] Datasource configs are **not editable** by dashboard editors (`editable: false` in provisioning)
 - [ ] No dashboards expose raw infrastructure credentials in their query text

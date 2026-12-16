@@ -11,9 +11,9 @@ Application / Infrastructure
   │
   │  Exposes /metrics endpoint (Prometheus format)
   ▼
-Grafana Agent (River config)
-  │  prometheus.scrape — polls every 15s
-  │  prometheus.remote_write
+Collector: Prometheus (local stack) or Grafana Alloy (alongside your workloads)
+  │  Scrapes every 15s
+  │  Remote-writes to Mimir
   ▼
 Mimir Distributor (port 9009, /api/v1/push)
   │  Validates, de-duplicates, enforces limits
@@ -48,7 +48,7 @@ Application (stdout/stderr in container)
   │
   │  Docker daemon buffers logs
   ▼
-Grafana Agent (loki.source.docker)
+Grafana Alloy (loki.source.docker)
   │  Reads via Docker API
   │  Applies label extraction (container name, service, level)
   │  Drops debug-level logs (configurable)
@@ -84,10 +84,10 @@ User browser
 ```
 Application (instrumented with OpenTelemetry SDK)
   │
-  │  OTLP gRPC/HTTP export to Grafana Agent
+  │  OTLP gRPC/HTTP export to Grafana Alloy
   ▼
-Grafana Agent (otelcol.receiver.otlp)
-  │  otelcol.exporter.otlp → Tempo
+Grafana Alloy (otelcol.receiver.otlp)
+  │  batches, then otelcol.exporter.otlp → Tempo
   ▼
 Tempo Distributor (port 4317 gRPC, 4318 HTTP)
   │  Validates, routes by trace ID
@@ -142,35 +142,42 @@ This correlation is configured in `grafana/provisioning/datasources/datasources.
 
 ---
 
-## Audit log flow (security)
+## Security event flows
+
+Grafana OSS has no dedicated audit log (that is a Grafana Enterprise feature). This stack builds
+an equivalent from what OSS does provide: one log line per HTTP request, and Grafana's own metrics.
 
 ```
-Grafana (login, permission changes, API key creation)
-  │  GF_LOG_FILTERS captures audit events
-  │  Written to container stdout
+Grafana (GF_SERVER_ROUTER_LOGGING=true)
+  │  logfmt line per request: method, path, status, user, remote address
+  │  written to container stdout
   ▼
-Grafana Agent (loki.source.docker)
-  │  Label: {app="grafana", type="audit"}
+Grafana Alloy (loki.source.docker), label service="grafana"
   ▼
 Loki
   │
   ▼
-Grafana "Security Audit Log" dashboard
-  │  Query: {app="grafana"} |= "audit"
+"Grafana Access & Security" dashboard
+  │  denied requests:     {service="grafana"} | logfmt | status=~"401|403"
+  │  admin/permission/datasource changes: write calls to /api/admin, /api/teams, /api/access-control, ...
+  │  login attempts:      grafana_api_login_post_total (Mimir)
   ▼
-Compliance evidence (SOC2 CC6.1, CC7.2)
+Alerts: GrafanaLoginAttemptSpike, GrafanaUserCreated (prometheus/rules/security-alerts.yml)
 ```
 
 ```
-AWS API calls (all services)
+AWS API calls (every region)
   │
   ▼
-CloudTrail
-  │  Encrypted with KMS CMK
-  │  Object Lock (WORM) — immutable
-  ▼
-S3 (cloudtrail bucket)
-  │  90-day query window via Athena (optional)
-  ▼
-Compliance evidence (SOC2 CC8.1)
+CloudTrail (multi-region, log file validation on)
+  │  encrypted with the stack's KMS key
+  ├─────────────────────────────────────┐
+  ▼                                     ▼
+S3 audit bucket                       EventBridge rules (near real time)
+  Object Lock, GOVERNANCE mode            KMS key disabled or scheduled for deletion
+  (WORM for the retention period)         CloudTrail stopped, deleted or changed
+  queryable with Athena                   bucket policy / public access block changed
+                                          AccessDenied on write calls
+                                        ▼
+                                      SNS topic (KMS-encrypted) → email, chat or pager
 ```

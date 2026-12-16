@@ -1,227 +1,211 @@
 # Secure Observability Stack
 
-> **Production-ready LGTM stack with enterprise security controls — deployed on AWS via Terraform.**
+[![CI](https://github.com/rogerrobertson-ops/SecureObservabilityStack/actions/workflows/ci.yml/badge.svg)](https://github.com/rogerrobertson-ops/SecureObservabilityStack/actions/workflows/ci.yml)
 
-A reference implementation bridging two disciplines that are rarely designed together: **full-stack observability** (Grafana, Loki, Mimir, Tempo) and **enterprise security governance** (SOC2-aligned controls, least-privilege IAM, encryption at rest/in transit, audit logging).
+> **The Grafana LGTM stack (Loki, Grafana, Tempo, Mimir) on AWS, with security controls built in from the start, deployed with Terraform.**
 
-Built for platform engineering teams operating in regulated environments — financial services, healthcare, public sector — where observability infrastructure itself must meet the same compliance bar as the systems it monitors.
+A reference implementation that brings together two things usually designed separately:
+**full-stack observability** (metrics, logs and traces in Grafana) and **security governance**
+(least-privilege IAM, encryption with a customer managed key, immutable audit logs, security event alerting).
+
+It is aimed at platform teams in regulated sectors (financial services, healthcare, public sector),
+where the monitoring platform has to meet the same bar as the systems it monitors. A Grafana that can
+read every log in the company is a high-value target, and this design treats it as one.
 
 ---
 
-## Why this exists
+## Architecture
 
-Most observability deployments treat security as a bolt-on. This stack inverts that: security controls are the foundation, and the observability tooling is deployed on top. The result is a stack that your security team approves *and* your engineering team actually uses.
-
+```mermaid
+flowchart LR
+    subgraph VPC["VPC (private subnets unless noted)"]
+        direction LR
+        W["Workloads +<br/>Alloy / Prometheus"] -->|remote write| M[Mimir]
+        W -->|push| L[Loki]
+        W -->|OTLP| T[Tempo]
+        T -->|span metrics| M
+        G[Grafana] --> M & L & T
+        G --> DB[(RDS PostgreSQL)]
+        ALB["ALB · TLS 1.2+<br/>(public subnets)"] --> G
+    end
+    U((Users)) -->|HTTPS| ALB
+    IdP[Okta / Entra ID] -. OIDC .- G
+    M & L & T --> S3[("S3 · one bucket each<br/>KMS-encrypted")]
+    CT[CloudTrail] --> AB[("Audit bucket<br/>Object Lock")]
+    CT --> EB[EventBridge rules] --> SNS[SNS security alerts]
 ```
-┌─────────────────────────────────────────────────────┐
-│                   Grafana (TLS, SSO, RBAC)          │
-├──────────────┬──────────────┬────────────────────────┤
-│  Mimir       │    Loki      │       Tempo            │
-│  (Metrics)   │   (Logs)     │      (Traces)          │
-├──────────────┴──────────────┴────────────────────────┤
-│           Grafana Agent (OpenTelemetry)              │
-├─────────────────────────────────────────────────────┤
-│     AWS: VPC · ECS · KMS · IAM · S3 · CloudTrail   │
-└─────────────────────────────────────────────────────┘
-```
+
+| Layer | What runs | Where |
+|-------|-----------|-------|
+| Entry | Application Load Balancer, TLS 1.2/1.3, HTTP→HTTPS redirect, access logs | Public subnets |
+| Visualisation | Grafana, SSO through OpenID Connect, autoscaling | ECS Fargate, private subnets |
+| Storage engines | Mimir (metrics), Loki (logs), Tempo (traces), monolithic mode, found via Cloud Map DNS | ECS Fargate, private subnets |
+| State | S3 bucket per signal (KMS, versioned, TLS-only); RDS PostgreSQL for Grafana | Private |
+| Audit | Multi-region CloudTrail → Object Lock bucket; EventBridge → SNS for security events | Account-wide |
+
+More detail in [`docs/architecture/overview.md`](docs/architecture/overview.md) and
+[`docs/architecture/data-flows.md`](docs/architecture/data-flows.md).
 
 ---
 
-## Features
+## Security controls
 
-### Observability
-- **Grafana** — unified dashboards, alerting, and on-call routing
-- **Mimir** — horizontally scalable, multi-tenant Prometheus-compatible metrics
-- **Loki** — log aggregation with label-based indexing (S3 backend)
-- **Tempo** — distributed tracing with OpenTelemetry ingest
-- **Grafana Agent** — unified telemetry collector (metrics + logs + traces)
-- **Alertmanager** — alert routing with PagerDuty and Slack integrations
+**Identity and access**
+- Grafana single sign-on through OpenID Connect (Okta, Microsoft Entra ID); roles come from IdP groups and anyone without a mapped role is refused
+- One IAM task role per service: Grafana's has no AWS permissions at all; Mimir, Loki and Tempo can each reach only their own bucket, and use the key only through S3
+- No long-lived credentials: task roles for AWS, Secrets Manager for passwords (the RDS password is generated and rotated by RDS)
 
-### Security controls
-- **Encryption at rest** — KMS-managed keys for S3 (Loki/Mimir/Tempo storage)
-- **Encryption in transit** — TLS termination at ALB, internal mTLS via service mesh
-- **Least-privilege IAM** — per-service task roles, no wildcard policies
-- **Network isolation** — private subnets, no public IP assignment on data plane
-- **SSO integration** — Grafana configured for SAML/OIDC (Okta/Azure AD examples)
-- **RBAC** — Grafana Organisations and Teams mapped to AD groups
-- **Audit logging** — CloudTrail + Grafana audit log forwarded to Loki
-- **Secret management** — AWS Secrets Manager, no secrets in environment variables
-- **SOC2 alignment** — control mapping documented in `/docs/security/`
+**Encryption**
+- One customer managed KMS key, rotated yearly, for S3, RDS, Secrets Manager, CloudWatch Logs and SNS
+- TLS enforced by every bucket policy; TLS required to the database; TLS 1.2+ at the ALB
 
-### Infrastructure
-- **Terraform** — full IaC, remote state in S3 with DynamoDB locking
-- **ECS Fargate** — serverless containers, no EC2 instance management
-- **Multi-environment** — dev/prod parity with environment-specific tfvars
-- **Docker Compose** — local development stack, mirrors production config
+**Network**
+- Only the ALB is public. Every task and the database run in private subnets with no public IP
+- Security groups allow only the flows the stack needs; the VPC's default security group allows nothing
+- S3 gateway endpoint keeps storage traffic on the AWS network; VPC Flow Logs for all traffic
+
+**Audit and detection**
+- Multi-region CloudTrail with log file validation, stored with S3 Object Lock (WORM)
+- EventBridge alerts on KMS key disable or deletion, CloudTrail tampering, bucket policy changes and AccessDenied errors
+- Grafana's request log in Loki, with a "Grafana Access & Security" dashboard and alerts on login spikes and new accounts
+
+**Containers**
+- Non-root users and read-only root filesystems for every service; no ECS Exec; deployment circuit breakers with automatic rollback
+
+The [threat model](docs/security/threat-model.md) walks through these with STRIDE, including what is
+**not** covered. The [SOC 2 control mapping](docs/security/soc2-control-mapping.md) links each control to the code.
 
 ---
 
-## Quick start
+## Run it locally
 
-### Prerequisites
-
-| Tool | Version |
-|------|---------|
-| Terraform | >= 1.5 |
-| AWS CLI | >= 2.0 |
-| Docker + Compose | >= 24.0 |
-| `jq` | any |
-
-### Local development (Docker Compose)
+Needs Docker with Compose v2.
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/secure-observability-stack
-cd secure-observability-stack
+git clone https://github.com/rogerrobertson-ops/SecureObservabilityStack.git
+cd SecureObservabilityStack
 
-# Start the full local stack
 docker compose -f docker/docker-compose.yml up -d
-
-# Verify all services are healthy
-./scripts/healthcheck.sh
-
-# Open Grafana (admin / changeme_local)
-open http://localhost:3000
+WAIT_SECONDS=120 ./scripts/healthcheck.sh
 ```
 
-### AWS deployment
+Open Grafana at <http://localhost:3000> (`admin` / `changeme_local`, or set `GRAFANA_ADMIN_PASSWORD`).
+Two dashboards are provisioned: **Observability Stack Health** and **Grafana Access & Security**.
+
+The local stack mirrors the AWS one with filesystem storage. Prometheus scrapes every component, evaluates
+the alert rules and writes to Mimir. Alloy collects every container's logs into Loki and receives
+OpenTelemetry traces on `localhost:4317` (gRPC) and `localhost:4318` (HTTP), so you can point an
+instrumented app at it.
+
+| Service | URL |
+|---------|-----|
+| Grafana | <http://localhost:3000> |
+| Prometheus | <http://localhost:9090> |
+| Alertmanager | <http://localhost:9093> |
+| Alloy UI | <http://localhost:12345> |
+| Mimir / Loki / Tempo APIs | `:9009` / `:3100` / `:3200` |
+
+---
+
+## Deploy to AWS
+
+Needs Terraform ≥ 1.10, the AWS CLI, an ACM certificate for your Grafana host name, and two availability zones.
 
 ```bash
-# 1. Bootstrap remote state
-cd terraform/environments/dev
-terraform init
-terraform apply -target=module.state_backend
+# 1. Once per account: the encrypted, versioned state bucket
+cd terraform/bootstrap
+terraform init && terraform apply
 
-# 2. Configure your tfvars
-cp terraform.tfvars.example terraform.tfvars
-# Edit: domain, SSO settings, alert destinations
+# 2. Configure an environment
+cd ../environments/dev
+cp backend.hcl.example backend.hcl            # set the bucket from step 1
+cp terraform.tfvars.example terraform.tfvars  # domain, certificate, SSO, alert email
+terraform init -backend-config=backend.hcl
 
 # 3. Deploy
-terraform plan
-terraform apply
+terraform plan -out=tfplan
+terraform apply tfplan
 
-# 4. Retrieve Grafana URL and initial credentials
-./scripts/get-outputs.sh dev
+# 4. DNS target and admin login
+../../../scripts/get-outputs.sh dev
+```
+
+Then point a CNAME for your domain at the ALB, and load the dashboards with
+`GRAFANA_URL=... GRAFANA_API_KEY=... ./scripts/import-dashboards.sh`.
+
+| | dev | prod |
+|---|---|---|
+| NAT gateways | 1 shared | 1 per AZ |
+| Grafana tasks | 1–2 | 2–6 |
+| Database | single-AZ `db.t4g.micro` | Multi-AZ `db.t4g.small`, 14-day backups |
+| Retention (logs / metrics / traces) | 7 / 30 / 3 days | 90 / 395 / 30 days |
+| Deletion protection | off | on |
+
+Collectors in the VPC send to the endpoints printed by `get-outputs.sh`
+(`mimir.<project>-<env>.internal:9009` and so on).
+
+---
+
+## Repository layout
+
+```
+terraform/
+├── bootstrap/              State bucket (run once per account)
+├── environments/
+│   ├── dev/                Small, cheap, disposable
+│   └── prod/               HA, longer retention, deletion protection
+└── modules/
+    ├── stack/              Wires everything together; ALB; Grafana admin secret
+    ├── networking/         VPC, subnets, NAT, S3 endpoint, security groups, flow logs
+    ├── monitoring/         KMS key, S3 buckets, CloudTrail, EventBridge security alerts
+    ├── iam/                Per-service task roles, execution role, flow-log role
+    ├── database/           RDS PostgreSQL for Grafana
+    └── ecs/                Cluster, Cloud Map, Grafana, Loki, Mimir, Tempo (+ config templates)
+docker/docker-compose.yml   Local stack
+alloy/                      Log and trace collection (Grafana Alloy)
+prometheus/                 Scrape config and alert rules
+alertmanager/               Alert routing (Slack, PagerDuty)
+loki/ mimir/ tempo/         Local configs
+grafana/                    Datasource and dashboard provisioning, dashboards
+scripts/                    healthcheck, get-outputs, import/backup dashboards, rotate-secrets
+docs/
+├── architecture/           Overview and data flows
+├── runbooks/               Incident response, disaster recovery, scaling
+└── security/               Threat model, SOC 2 mapping, hardening checklist
 ```
 
 ---
 
-## Repository structure
+## How it's tested
 
-```
-secure-observability-stack/
-│
-├── terraform/
-│   ├── modules/
-│   │   ├── networking/        # VPC, subnets, security groups, ALB
-│   │   ├── ecs/               # ECS cluster, task definitions, services
-│   │   ├── iam/               # Task roles, instance profiles, policies
-│   │   └── monitoring/        # CloudWatch, CloudTrail, alerting
-│   └── environments/
-│       ├── dev/               # Dev tfvars, backend config
-│       └── prod/              # Prod tfvars, tighter controls
-│
-├── docker/
-│   └── docker-compose.yml     # Full local stack
-│
-├── grafana/
-│   ├── dashboards/            # Dashboard JSON (infrastructure, security, SLOs)
-│   └── provisioning/          # Datasource and dashboard provisioning configs
-│
-├── prometheus/
-│   └── prometheus.yml         # Scrape configs, recording rules
-│
-├── loki/
-│   └── loki-config.yml        # Storage, retention, limits config
-│
-├── tempo/
-│   └── tempo-config.yml       # Trace ingestion, S3 backend
-│
-├── alertmanager/
-│   └── alertmanager.yml       # Routing, PagerDuty, Slack receivers
-│
-├── scripts/
-│   ├── healthcheck.sh         # Verify all services responding
-│   ├── get-outputs.sh         # Retrieve Terraform outputs
-│   ├── rotate-secrets.sh      # Rotate Grafana API keys via Secrets Manager
-│   └── backup-dashboards.sh   # Export dashboard JSON to git
-│
-└── docs/
-    ├── architecture/
-    │   ├── overview.md        # Architecture decisions and rationale
-    │   └── data-flows.md      # How telemetry moves through the stack
-    ├── runbooks/
-    │   ├── incident-response.md
-    │   ├── scaling.md
-    │   └── disaster-recovery.md
-    └── security/
-        ├── soc2-control-mapping.md
-        ├── threat-model.md
-        └── hardening-checklist.md
-```
+Every push and pull request runs [CI](.github/workflows/ci.yml):
+
+1. **Terraform:** `fmt -check` and `validate` for the bootstrap and both environments
+2. **Component configs:** each checked by its own tool: `promtool` (Prometheus config and rules),
+   `amtool` (Alertmanager), `alloy fmt`, `loki -verify-config` for the local and the rendered ECS
+   configs; the rendered Mimir and Tempo ECS configs are started to prove they parse; `shellcheck` on every script
+3. **End to end:** starts the full local stack and checks that every service is ready, Grafana can reach
+   each datasource, dashboards and alert rules are loaded, and that **metrics reach Mimir, container logs
+   reach Loki, and a test trace sent through Alloy reaches Tempo**
+
+`terraform plan` and `apply` need an AWS account and are not part of CI.
 
 ---
 
-## Included dashboards
+## Known limitations
 
-| Dashboard | Description |
-|-----------|-------------|
-| Infrastructure Overview | CPU, memory, network across ECS services |
-| Security Audit Log | Grafana login events, permission changes, API key usage |
-| SLO Tracker | Error budget burn rate, availability by service |
-| Loki Log Volume | Ingestion rate, retention burn, label cardinality |
-| AWS Cost Correlation | CloudWatch billing metrics overlaid with load |
-| Kubernetes Cluster | Node health, pod churn, resource saturation (optional) |
-
----
-
-## Security architecture decisions
-
-See [`docs/security/threat-model.md`](docs/security/threat-model.md) for the full threat model.
-
-Key decisions:
-
-1. **Loki/Mimir/Tempo storage on S3** with KMS encryption and bucket policies blocking public access and cross-account access by default.
-
-2. **No long-lived credentials** — ECS task roles assume permissions at runtime via IMDS. AWS Secrets Manager handles Grafana's database password and SMTP credentials.
-
-3. **Grafana runs as non-root** (UID 472) in a read-only container filesystem. The ECS task definition enforces this.
-
-4. **Alert routing uses separate credentials per destination** — PagerDuty and Slack tokens are stored as separate Secrets Manager entries, not a shared config blob.
-
-5. **Audit logs are immutable** — CloudTrail logs land in a dedicated S3 bucket with Object Lock (WORM) enabled. Grafana audit logs forward to Loki with a separate retention policy.
-
----
-
-## SOC2 control mapping (excerpt)
-
-| SOC2 Control | Implementation |
-|-------------|----------------|
-| CC6.1 — Logical access | Grafana SSO + RBAC, no shared credentials |
-| CC6.3 — Access removal | SSO group membership controls Grafana access automatically |
-| CC7.2 — System monitoring | CloudTrail + Grafana audit log → Loki |
-| CC8.1 — Change management | All infra changes via Terraform, PR-reviewed |
-| A1.2 — Availability monitoring | SLO dashboards, alerting, runbooks |
-
-Full mapping in [`docs/security/soc2-control-mapping.md`](docs/security/soc2-control-mapping.md).
-
----
-
-## Contributing
-
-Pull requests welcome. Please read [`CONTRIBUTING.md`](CONTRIBUTING.md) first.
-
-Areas where contributions are especially useful:
-- Additional cloud providers (Azure, GCP Terraform modules)
-- Helm chart version of the stack
-- Additional dashboard JSON
-- Hardening guides for specific compliance frameworks (HIPAA, PCI-DSS)
+- Mimir, Loki and Tempo run as one task each (monolithic mode). Fine for moderate volumes; see
+  [`docs/runbooks/scaling.md`](docs/runbooks/scaling.md) for moving to microservices mode.
+- Traffic between services inside the VPC is not TLS-encrypted.
+- Telemetry ingest inside the VPC is unauthenticated (single tenant).
+- Grafana OSS has no audit log (an Enterprise feature); request logs and metrics stand in for it.
 
 ---
 
 ## Licence
 
-MIT — use freely, attribution appreciated.
+[MIT](LICENSE)
 
 ---
 
-*Built by [Roger Robertson](https://linkedin.com/in/robertsonroger) — Senior Solutions Architect with experience deploying secure cloud infrastructure in regulated enterprise environments.*
+*Built by [Roger Robertson](https://linkedin.com/in/robertsonroger), Senior Solutions Architect with experience deploying secure cloud infrastructure in regulated enterprise environments.*
